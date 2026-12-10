@@ -32,8 +32,10 @@ from deepspeed.utils.nvtx import instrument_w_nvtx
 _REFLOW_FLAT_GRAD_MSG = "Reflow uses its own gradient buffers; {api} is not supported under reflow."
 _DEFAULT_BUCKETWISE_SHARD_ELEMS = 50000000
 # A power of two, so every full slice is a whole number of SIMD blocks and the kernel's scalar tail is the same
-# elements as in an unsliced call; the sliced commit stays bit-exact.
-_STATE_COMMIT_SLICE_ELEMS = 1 << 25
+# elements as in an unsliced call; the sliced commit stays bit-exact. Each slice is one OpenMP region whose start-up
+# costs about 5 ms on a 20-core host: 32M-element slices reached 52 GB/s where one 400M call reached 82 GB/s, so a
+# slice covers a whole 400M sub-group (the affinity mask still switches between slices, within ~130 ms).
+_STATE_COMMIT_SLICE_ELEMS = 1 << 29
 
 
 class _StagedReady(NamedTuple):
@@ -72,6 +74,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # (backward window, final pass of a clipped or rescaled step)
         self._reflow_persist_ratios = ratios
         self._reflow_fused_enabled = any(ratio != 1.0 for ratio in ratios)
+        # "search": measure the iteration time of a few shares and keep the fastest (see _reflow_search_observe).
+        self._reflow_search = self._reflow_new_search() if "search" in ratios else None
         self._reflow_config = reflow_config
         # These attributes must exist before super().__init__ runs: the parent constructor
         # calls initialize_optimizer_states, which sizes the Reflow gradient slots.
@@ -92,6 +96,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_fused_from = []
         self._reflow_fused_from_clipped = []
         self._reflow_fused_boundary_align = 128
+        # One multi-tensor norm per bucket instead of a copy and four launches per parameter on the autograd thread.
+        self._reflow_batched_norms = self._reflow_probe_batched_norms()
         self._reflow_commit_logs = []
         self._reflow_fused_jobs = {}
         self._reflow_persist_rate = None
@@ -764,6 +770,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         comm_dtype = self.get_param_comm_dtype(params_to_release[0])
         bucket = self.ipg_buckets[comm_dtype]
         norm_staging = self._unused_ipg_buffer(bucket, get_norm_dtype()) if is_boundary else None
+        batched_norms = [] if is_boundary and self._reflow_batched_norms else None
         accum_staging = None
         ipg_storage = None
         if stream_needs_sync and bucket.buffer is not None:
@@ -934,12 +941,16 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 if enqueue_ready:
                     self._bucketwise_schedule_enqueue_range(sub_group_id, dest_offset, grad_numel, copy_event,
                                                             stage_checkpoint)
-                if norm_staging is not None and grad_numel <= norm_staging.numel():
-                    # The copy and the norm both run on the bucket's producer stream before its next write.
-                    norm_input = norm_staging[:grad_numel]
-                    norm_input.copy_(grad_buffer.view(-1))
-                    grad_buffer = norm_input
-                self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(grad_buffer)
+                if batched_norms is not None:
+                    # Norms run together after the loop, still on the bucket's producer stream before its next write.
+                    batched_norms.append((param_id, grad_buffer.view(-1)))
+                else:
+                    if norm_staging is not None and grad_numel <= norm_staging.numel():
+                        # The copy and the norm both run on the bucket's producer stream before its next write.
+                        norm_input = norm_staging[:grad_numel]
+                        norm_input.copy_(grad_buffer.view(-1))
+                        grad_buffer = norm_input
+                    self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(grad_buffer)
 
             if not is_sync_device:
                 if param.grad is not None:
@@ -950,7 +961,20 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     converted_grad.record_stream(copy_grad_stream)
             param.grad = None
 
+        if batched_norms:
+            norms = torch._foreach_norm([view for _, view in batched_norms], 2, dtype=get_norm_dtype())
+            for (param_id, _), norm in zip(batched_norms, norms):
+                self.norm_for_param_grads[param_id] = norm
         return buffers
+
+    @staticmethod
+    def _reflow_probe_batched_norms():
+        """Whether this torch computes several norms in one launch while accumulating in the norm dtype."""
+        try:
+            torch._foreach_norm([torch.zeros(1, dtype=torch.bfloat16)], 2, dtype=get_norm_dtype())
+        except (AttributeError, TypeError, RuntimeError):
+            return False
+        return True
 
     def reset_cpu_buffers(self):
         super().reset_cpu_buffers()
@@ -1155,6 +1179,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
     def _reflow_plan_boundaries(self, counts, ratio):
         total = sum(counts)
+        if ratio == "search":
+            ratio = self._reflow_search["current"]
         if ratio != "gap":
             budget = int(total * ratio)
         elif self._reflow_persist_gap is None or self._reflow_persist_rate is None:
@@ -1181,6 +1207,73 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         rate = persisted / elapsed
         previous = self._reflow_persist_rate
         self._reflow_persist_rate = rate if previous is None else 0.5 * (previous + rate)
+
+    @staticmethod
+    def _reflow_new_search(candidates=(1.0, 0.5, 0.25, 0.0), probe_steps=2, exploit_steps=100):
+        return {
+            "candidates": list(candidates),
+            "probe": list(range(len(candidates))),  # candidate indices still to measure in this round
+            "times": {},
+            "current": candidates[0],
+            "steps_on_current": 0,
+            "exploit_left": 0,
+            "probe_steps": probe_steps,
+            "exploit_steps": exploit_steps,
+            "last_step_at": None,
+        }
+
+    def _reflow_search_observe(self, now=None, iteration_time=None):
+        """Attribute the last iteration to the share that produced it and move the search on.
+
+        The share chosen at the end of step N decides the Ready of window N+1, while the Persist of window N
+        runs into its forward, so an interval is credited to a share only when both windows used it
+        (the second step on a share). The probe measures every candidate once per round; the fastest is
+        kept for ``exploit_steps`` steps, after which its neighbours are measured again. Ranks agree on
+        the time by taking the maximum, so they keep the same share.
+        """
+        search = self._reflow_search
+        if search is None:
+            return
+        now = time.perf_counter() if now is None else now
+        last, search["last_step_at"] = search["last_step_at"], now
+        if iteration_time is None:
+            if last is None:
+                return
+            iteration_time = now - last
+        search["steps_on_current"] += 1
+        if search["steps_on_current"] < search["probe_steps"]:
+            return
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            shared = torch.tensor([iteration_time],
+                                  dtype=torch.float64,
+                                  device=get_accelerator().current_device_name())
+            dist.all_reduce(shared, op=dist.ReduceOp.MAX)
+            iteration_time = shared.item()
+        candidates = search["candidates"]
+        index = candidates.index(search["current"])
+        if search["probe"]:
+            search["times"][index] = iteration_time
+            search["probe"].remove(index)
+            if search["probe"]:
+                search["current"] = candidates[search["probe"][0]]
+            else:
+                best = min(search["times"], key=search["times"].get)
+                search["current"] = candidates[best]
+                search["exploit_left"] = search["exploit_steps"]
+                if not dist.is_initialized() or dist.get_rank() == 0:
+                    logger.info("Reflow persist_ratio search: " +
+                                ", ".join(f"{candidates[i]}: {t * 1000:.0f} ms"
+                                          for i, t in sorted(search["times"].items())) +
+                                f" -> keeping {candidates[best]} for {search['exploit_steps']} steps")
+            search["steps_on_current"] = 0
+            return
+        search["exploit_left"] -= search["probe_steps"]
+        if search["exploit_left"] <= 0:
+            # Re-measure the neighbours of the kept share and the share itself.
+            search["times"] = {}
+            search["probe"] = [i for i in (index - 1, index, index + 1) if 0 <= i < len(candidates)]
+            search["current"] = candidates[search["probe"][0]]
+        search["steps_on_current"] = 0
 
     def _reflow_update_persist_gap(self):
         # Runs once the previous commit is joined. The gap is the time it had before the pool was needed
@@ -2037,6 +2130,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._wait_for_accum_gradient()
         self._wait_for_pending_state_updates()
         self._reflow_update_persist_gap()
+        self._reflow_search_observe()
         self._pre_step()
         self._partition_all_parameters()
         # The backward epilogue orders the reductions. Missing gradients and NVMe subgroups

@@ -84,6 +84,8 @@ def test_reflow_persist_ratio_takes_a_share_or_gap():
     assert clipped.persist_ratio == 1.0 and clipped.persist_ratio_clipped == 0.3
     assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio_clipped":
                                                   "gap"})).zero_config.reflow.persist_ratio_clipped == "gap"
+    assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio":
+                                                  "search"})).zero_config.reflow.persist_ratio == "search"
 
 
 @pytest.mark.parametrize("field", ["persist_ratio", "persist_ratio_clipped"])
@@ -3166,6 +3168,27 @@ def test_rescale_pass_starts_every_shard_from_the_committed_scale(native_adam):
     assert "rescale_from" not in later and fake._reflow_fused_jobs[0]["combined_scale"] == 0.25
 
 
+def test_persist_ratio_search_keeps_the_fastest_share():
+    """The search credits an interval to a share after two steps on it, keeps the fastest, then re-probes neighbours."""
+    fake = SimpleNamespace(_reflow_search=ReflowOptimizer_Stage3._reflow_new_search(exploit_steps=6))
+    observe = ReflowOptimizer_Stage3._reflow_search_observe
+    search = fake._reflow_search
+    seconds = {1.0: 3.8, 0.5: 3.0, 0.25: 2.9, 0.0: 2.8}
+    visited = []
+    for _ in range(9):  # two steps per candidate (the time is given, so no unmeasured first step), then exploit
+        visited.append(search["current"])
+        observe(fake, now=0.0, iteration_time=seconds[search["current"]])
+    assert visited == [1.0, 1.0, 0.5, 0.5, 0.25, 0.25, 0.0, 0.0, 0.0]
+    assert search["current"] == 0.0 and not search["probe"] and search["exploit_left"] == 6
+    for _ in range(6):
+        observe(fake, now=0.0, iteration_time=seconds[0.0])
+    # After the exploit span the neighbours of the kept share are measured again (0.25 and 0.0).
+    assert search["probe"] == [2, 3] and search["current"] == 0.25
+    for _ in range(4):
+        observe(fake, now=0.0, iteration_time=seconds[search["current"]] + (0.5 if search["current"] == 0.0 else 0.0))
+    assert search["current"] == 0.25 and search["exploit_left"] == 6
+
+
 def get_fused_commit_config(reflow,
                             persist_ratio,
                             precision="bf16",
@@ -3216,6 +3239,34 @@ class TestReflowFusedCommitMatchesZeroOffload(DistributedTest):
             on_initialize=lambda engine: plans.append(list(engine.optimizer._reflow_fused_from)),
             state_keys=FUSED_STATE_KEYS)
         assert any(start is not None for start in plans[0])
+        assert expected["skipped_steps"] == actual["skipped_steps"] == 0
+        for key in ("losses", "fp32_params", *FUSED_STATE_KEYS):
+            for want, got in zip(expected[key], actual[key]):
+                assert torch.equal(want, got)
+
+
+@needs_gpu_accelerator
+class TestReflowFusedCommitSearch(DistributedTest):
+    world_size = 1
+
+    def test_search_probes_every_share_and_matches_zero_offload(self):
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=12)
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, "search"),
+                                     batches,
+                                     state_keys=FUSED_STATE_KEYS)
+        captured = {}
+        actual = train_and_collect(copy.deepcopy(model),
+                                   get_fused_commit_config(True, "search"),
+                                   batches,
+                                   on_initialize=lambda engine: captured.setdefault("optimizer", engine.optimizer),
+                                   state_keys=FUSED_STATE_KEYS)
+        search = captured["optimizer"]._reflow_search
+        # 1 unmeasured step + 4 shares x 2 steps: the first round is complete and a share was kept.
+        assert not search["probe"] and search["exploit_left"] > 0 and len(search["times"]) == 4
         assert expected["skipped_steps"] == actual["skipped_steps"] == 0
         for key in ("losses", "fp32_params", *FUSED_STATE_KEYS):
             for want, got in zip(expected[key], actual[key]):

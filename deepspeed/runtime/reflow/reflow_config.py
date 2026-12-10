@@ -48,13 +48,15 @@ class ReflowConfig(DeepSpeedConfigModel):
     state_update_backward_cores: Optional[int] = Field(None, ge=1)
     """Limit the state commit's backward CPU mask; ``None`` uses all worker CPUs."""
 
-    persist_ratio: Union[float, Literal["gap"]] = 1.0
+    persist_ratio: Union[float, Literal["gap", "search"]] = 1.0
     """Share of the resident optimizer elements whose FP32 master and moments Persist commits after
     ``step()``. The rest commit during backward in the pass that generates their low-precision weights,
     which moves 28 instead of 16 + 26 bytes per element (Adam only). ``"gap"`` persists only what the
-    commit can finish between ``step()`` and the first optimizer work of the next step."""
+    commit can finish between ``step()`` and the first optimizer work of the next step. ``"search"``
+    measures the iteration time of the shares 1.0, 0.5, 0.25 and 0.0 for two steps each, keeps the
+    fastest for 100 steps, then re-measures its neighbours."""
 
-    persist_ratio_clipped: Optional[Union[float, Literal["gap"]]] = None
+    persist_ratio_clipped: Optional[Union[float, Literal["gap", "search"]]] = None
     """The share Persist keeps on a step whose final gradient scale differs from the preview (gradient
     clipping or a loss-scale change). Such a step reruns every range inside ``step()``, with no backward
     left to overlap, so a smaller share than ``persist_ratio`` commits more of the state in that pass.
@@ -64,6 +66,6 @@ class ReflowConfig(DeepSpeedConfigModel):
     def _check_persist_ratio(self):
         for name in ("persist_ratio", "persist_ratio_clipped"):
             ratio = getattr(self, name)
-            if ratio is not None and ratio != "gap" and not 0.0 <= ratio <= 1.0:
-                raise ValueError(f"{name} must be between 0 and 1 or 'gap', got {ratio}")
+            if ratio is not None and ratio not in ("gap", "search") and not 0.0 <= ratio <= 1.0:
+                raise ValueError(f"{name} must be between 0 and 1, 'gap' or 'search', got {ratio}")
         return self

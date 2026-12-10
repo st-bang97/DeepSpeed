@@ -811,13 +811,13 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 | ----------- | ------- |
 | Limit the background state commit's worker CPU IDs during backward. When unset, all worker CPUs are available. Affinity changes take effect between commit slices. | `null` |
 
-***persist_ratio***: [number or "gap"]
+***persist_ratio***: [number, "gap" or "search"]
 
 | Description | Default |
 | ----------- | ------- |
-| Share of the resident optimizer elements whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work. Applies to Adam; Lion keeps every element on Persist. | `1.0` |
+| Share of the resident optimizer elements whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. Applies to Adam; Lion keeps every element on Persist. | `1.0` |
 
-***persist_ratio_clipped***: [number, "gap" or null]
+***persist_ratio_clipped***: [number, "gap", "search" or null]
 
 | Description | Default |
 | ----------- | ------- |

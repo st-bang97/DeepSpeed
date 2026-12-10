@@ -96,6 +96,9 @@ relative error, about 3e-8 times the square of the scale ratio; with low-precisi
 inversion inherits that state's rounding instead. `"gap"` measures the Persist
 throughput and the time between a commit's start and the next step's first optimizer work, and
 persists only as many elements as fit in that gap; the first two steps persist everything.
+`"search"` measures instead of estimating: it runs the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
+keeps the fastest iteration time for 100 steps and then re-measures that share's neighbours, so a
+machine where Persist slows the launch-bound main thread settles on a smaller share by itself.
 `persist_ratio_clipped` gives the final pass of a clipped or rescaled step its own share: that pass
 reruns every range inside `step()` with no backward left to overlap, so the uncommitted elements above
 its boundary commit there instead of waiting for Persist.
@@ -197,7 +200,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |
 | `state_update_cores` | `null` | Caps the worker CPU IDs used by the state commit during forward; `null` uses all worker CPUs. |
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |
-| `persist_ratio` | `1.0` | Share of the resident optimizer elements Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` persists only what the commit can finish before the next step's first optimizer work. Adam only; Lion keeps every element on Persist with a warning. |
+| `persist_ratio` | `1.0` | Share of the resident optimizer elements Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. Adam only; Lion keeps every element on Persist with a warning. |
 | `persist_ratio_clipped` | `null` | The share Persist keeps on a step whose final gradient scale differs from the preview (clipping or a loss-scale change). That step reruns every range inside `step()`, so a smaller share commits more state in that pass. `null` uses `persist_ratio`. |
 
 For example, this reserves one physical main core, uses its SMT siblings for the main thread,
