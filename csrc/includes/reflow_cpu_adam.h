@@ -22,7 +22,6 @@ inline void omp_set_num_threads(int) {}
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include "reflow_cpu_affinity.h"
 #include "reflow_ready.h"
 #include "reflow_simd.h"
@@ -35,14 +34,6 @@ enum ReflowAdamStore : int { kReflowStoreHalf = 0, kReflowStoreState = 1, kReflo
 // gradients are checked for non-finite values first, so a block is either committed whole or left
 // to Persist and the commit log tells which.
 constexpr size_t kReflowCommitBlockElems = 1 << 16;
-
-// Experiment switch: streaming stores for the FP32 master and moments written by Persist and fused
-// Ready, so the commit does not evict the main thread's working set from the shared cache.
-inline bool reflow_stream_state_enabled()
-{
-    static const bool enabled = std::getenv("REFLOW_PERSIST_STREAM") != nullptr;
-    return enabled;
-}
 
 // True when every gradient of the span is finite.
 template <typename ds_grad_precision_t>
@@ -423,8 +414,6 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad_Loop(size_t rounded_size,
     constexpr bool store_half = store_mode != kReflowStoreState;
     constexpr bool store_state = store_mode != kReflowStoreHalf;
     const bool stream_output = store_half && reflow_stream_ready_output<span>(half_params);
-    const bool stream_state = store_state && reflow_stream_state_enabled() &&
-                              reflow_stream_state_ok<span>(_params_fp32, _exp_avg, _exp_avg_sq);
     reflow_ready_loop(rounded_size, SIMD_WIDTH * span, serial, stream_output, [&](size_t i) {
         AVX_Data grad_4[span];
         reflow_simd_load<span>(grad_4, grads_half + i);
@@ -453,12 +442,11 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad_Loop(size_t rounded_size,
             reflow_simd_store_ready<span>(half_params + i, param_4, stream_output);
         }
         if constexpr (store_state) {
-            reflow_simd_store_state<span>(_params_fp32 + i, param_4, stream_state);
-            reflow_simd_store_state<span>(_exp_avg + i, momentum_4, stream_state);
-            reflow_simd_store_state<span>(_exp_avg_sq + i, variance_4, stream_state);
+            reflow_simd_store<span>(_params_fp32 + i, param_4);
+            reflow_simd_store<span>(_exp_avg + i, momentum_4);
+            reflow_simd_store<span>(_exp_avg_sq + i, variance_4);
         }
     });
-    if (stream_state) { _mm_sfence(); }
 }
 
 template <int span,

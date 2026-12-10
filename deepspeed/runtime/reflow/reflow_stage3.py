@@ -108,10 +108,14 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_commit_started_at = None
         self._reflow_window_first_task_at = None
         self._reflow_plan_logged = False
-        self._reflow_adaptive_cores = None
-        self._reflow_main_tid = threading.get_native_id()
-        self._reflow_main_sched_at_commit = None
-        self._reflow_main_sched_at_first_task = None
+        # state_update_cores="adaptive": the commit's cores follow the pool's idle time (_reflow_pace_persist).
+        self._reflow_pacing = None
+        # (start, elapsed or None while it runs, cores, persisted elements) of the last state commit, and the
+        # time the pool has spent on other tasks since that commit started.
+        self._reflow_last_commit = None
+        self._reflow_pool_busy = 0.0
+        self._reflow_pool_task_started_at = None
+        self._reflow_persist_rate_full = None
         # Prototype, not fully implemented; the double grad buffer is the default. With offload_param='cpu' one
         # grad slot only duplicates fp16_partitioned_groups_flat, so this writes the FP16 params there and saves
         # ~2 bytes/param. Read before super().__init__, whose initialize_optimizer_states sizes the buffers.
@@ -216,12 +220,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         else:
             state_update_cores = worker_cores[-state_update_core_count:]
         self._state_update_cpu_affinity_mask = set(state_update_cores) if state_update_cores else None
-        # "adaptive": shrink the commit's forward-phase cores while the main thread waits for a CPU.
-        self._reflow_adaptive_cores = ({
+        # "adaptive": the commit gets only the cores it needs to fit the pool's idle time.
+        self._reflow_pacing = ({
             "workers": list(worker_cores),
-            "count": len(worker_cores),
-            "quiet": 0
-        } if state_update_core_count == "adaptive" else None)
+            "count": len(worker_cores)
+        } if state_update_core_count == "adaptive" and worker_cores else None)
         backward_count = self._reflow_config.state_update_backward_cores
         backward_cores = worker_cores[-backward_count:] if backward_count is not None else worker_cores
         self._state_backward_cpu_affinity_mask = set(backward_cores)
@@ -310,7 +313,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if self._reflow_window_first_task_at is None:
                 # The first pool task after a commit marks when Persist has to be out of the way.
                 self._reflow_window_first_task_at = time.perf_counter()
-                self._reflow_main_sched_at_first_task = self._reflow_main_schedstat()
+            if self._reflow_pacing is not None:
+                fn = self._reflow_time_pool_task(fn)
             commit = self._last_state_update_future
             if commit is not None and commit.done():
                 commit = None
@@ -340,6 +344,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
             return self._bucketwise_update_executor.submit(run)
 
+        if self._reflow_pacing is not None and max_bucketwise_workers != 1:
+            # The pacing reads one pool thread's timeline: commit, then the Ready tasks queued behind it.
+            logger.warning("Reflow state_update_cores='adaptive' needs a single optimizer worker; the state commit "
+                           "keeps every worker core.")
+            self._reflow_pacing = None
         self._ready_batches = {}
         self._bucketwise_update_submit = _submit_bucketwise_task
         if max_bucketwise_workers == 1 and len(self._bucketwise_worker_cpu_affinity_masks[0]) > 1 and \
@@ -1089,6 +1098,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             original_cpus = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
             started = time.perf_counter()
             self._reflow_commit_started_at = started
+            cores = len(self._state_commit_cpu_affinity_mask() or ())
+            self._reflow_pool_busy = 0.0
+            self._reflow_last_commit = (started, None, cores, 0)
             persisted = 0
             try:
                 for sub_group_id, group_id, hyperparams, grad, committed in commits:
@@ -1098,7 +1110,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                         earlier[sub_group_id].set_result(None)
             finally:
                 self._pin_current_thread(original_cpus)
-            self._reflow_record_persist_rate(persisted, time.perf_counter() - started)
+            elapsed = time.perf_counter() - started
+            self._reflow_last_commit = (started, elapsed, cores, persisted)
+            self._reflow_record_persist_rate(persisted, elapsed, cores)
 
         try:
             tail = self._bucketwise_update_executor.submit(commit_all)
@@ -1201,7 +1215,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         elif self._reflow_persist_gap is None or self._reflow_persist_rate is None:
             budget = total
         else:
-            budget = int(self._reflow_persist_gap * self._reflow_persist_rate)
+            # What fits the gap is decided at full speed; a paced commit only spreads that work out.
+            budget = int(self._reflow_persist_gap * (self._reflow_persist_rate_full or self._reflow_persist_rate))
         fused_from = [None] * len(counts)
         fused = 0
         for sub_group_id, count in enumerate(counts):
@@ -1216,12 +1231,16 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 fused += count - persisted
         return fused_from, fused
 
-    def _reflow_record_persist_rate(self, persisted, elapsed):
+    def _reflow_record_persist_rate(self, persisted, elapsed, cores=None):
         if persisted <= 0 or elapsed <= 0:
             return
         rate = persisted / elapsed
         previous = self._reflow_persist_rate
         self._reflow_persist_rate = rate if previous is None else 0.5 * (previous + rate)
+        pacing = self._reflow_pacing
+        if pacing is None or cores == len(pacing["workers"]):
+            previous = self._reflow_persist_rate_full
+            self._reflow_persist_rate_full = rate if previous is None else 0.5 * (previous + rate)
 
     @staticmethod
     def _reflow_new_search(candidates=(1.0, 0.5, 0.25, 0.0), probe_steps=2, exploit_steps=100):
@@ -1309,52 +1328,67 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             search["current"] = candidates[search["probe"][0]]
         search["steps_on_current"] = 0
 
-    def _reflow_main_schedstat(self):
-        """(wall seconds, main thread run-queue wait seconds) now; the wait is None where /proc has no schedstat."""
-        try:
-            _, wait, _ = open(f"/proc/self/task/{self._reflow_main_tid}/schedstat").read().split()
-            return time.perf_counter(), int(wait) / 1e9
-        except (OSError, ValueError):
-            return time.perf_counter(), None
+    def _reflow_time_pool_task(self, fn):
+        """Count a pool task's run time as pool work of the current commit window."""
 
-    def _reflow_adapt_persist_cores(self):
-        """Keep the commit's forward-phase threads from crowding the main thread off its cores.
+        def timed(*args, **kwargs):
+            started = time.perf_counter()
+            self._reflow_pool_task_started_at = started
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._reflow_pool_task_started_at = None
+                self._reflow_pool_busy += time.perf_counter() - started
 
-        Between the end of step() and the first pool task of the next window the main thread drives the
-        forward; if it spent more than 15% of that time runnable but not running, the commit's threads (or
-        what they displace) are competing for its cores, so the commit's forward mask loses half its cores.
-        Ten quiet windows in a row give one doubling back.
+        return timed
+
+    def _reflow_pace_persist(self):
+        """Give the next state commit only the cores it needs to fit the pool's idle time.
+
+        A commit on every worker core saturates the memory channels, and whatever the main thread does
+        meanwhile (launching the forward, the ZeRO-3 hooks) runs measurably slower. The pool thread runs the
+        commit and then the Ready tasks queued behind it; the time it sat idle between the commit's start
+        and this step is how much longer the commit could have taken without delaying Ready. With enough
+        of that slack the next commit runs on half the cores; without any, or when the commit was still
+        running as this step began, it gets cores back.
         """
-        state = self._reflow_adaptive_cores
-        if state is None:
+        pacing, commit = self._reflow_pacing, self._reflow_last_commit
+        if pacing is None or commit is None:
             return
-        start, end = self._reflow_main_sched_at_commit, self._reflow_main_sched_at_first_task
-        self._reflow_main_sched_at_commit = None
-        if end is None:
-            end = self._reflow_main_schedstat()
-        if start is None or start[1] is None or end[1] is None or end[0] <= start[0]:
-            return
-        self._reflow_adapt_persist_cores_to((end[1] - start[1]) / (end[0] - start[0]))
-
-    def _reflow_adapt_persist_cores_to(self, wait_fraction, shrink_above=0.15, grow_below=0.05, quiet_steps=10):
-        state = self._reflow_adaptive_cores
-        workers = state["workers"]
-        count = state["count"]
-        if wait_fraction > shrink_above and count > 2:
-            count, state["quiet"] = max(2, count // 2), 0
-        elif wait_fraction < grow_below:
-            state["quiet"] += 1
-            if state["quiet"] >= quiet_steps and count < len(workers):
-                count, state["quiet"] = min(len(workers), count * 2), 0
-        else:
-            state["quiet"] = 0
-        if count != state["count"]:
-            state["count"] = count
-            self._state_update_cpu_affinity_mask = set(workers[-count:])
+        self._reflow_last_commit = None
+        started, elapsed, cores, persisted = commit
+        slack = None
+        if elapsed is not None:
+            if persisted <= 0:
+                return
+            now = time.perf_counter()
+            running = self._reflow_pool_task_started_at
+            busy = self._reflow_pool_busy + (now - running if running is not None else 0.0)
+            slack = (now - started) - elapsed - busy
+        count = self._reflow_paced_cores(cores, elapsed, slack, len(pacing["workers"]))
+        if count != pacing["count"]:
+            pacing["count"] = count
+            self._state_update_cpu_affinity_mask = set(pacing["workers"][-count:])
             if not dist.is_initialized() or dist.get_rank() == 0:
-                logger.info(f"Reflow state commit: main thread waited {100 * wait_fraction:.0f}% of the forward; "
-                            f"its forward-phase cores are now {count} of {len(workers)}")
-        return count
+                logger.info(f"Reflow state commit now runs on {count} of {len(pacing['workers'])} worker cores "
+                            f"(last commit {'unfinished' if elapsed is None else f'{elapsed * 1000:.0f} ms'}, "
+                            f"pool slack {'none' if slack is None else f'{slack * 1000:.0f} ms'})")
+
+    @staticmethod
+    def _reflow_paced_cores(cores, elapsed, slack, max_cores, scaling=0.7, keep=0.1, grow_below=0.05):
+        """Cores for the next commit, from the last commit's duration and the pool's idle time in its window.
+
+        Half the cores stretch a commit by about ``2 ** scaling`` (memory-bound kernels scale sublinearly).
+        The stretch must fit the slack and leave ``keep`` of the longer commit as margin; a commit left with
+        less than ``grow_below`` of its duration as slack, or still running at the next step, doubles its cores.
+        """
+        cores = max(1, cores)
+        if elapsed is None or slack < grow_below * elapsed:
+            return min(max_cores, cores * 2)
+        stretch = 2**scaling
+        if cores >= 2 and slack >= (stretch - 1 + keep * stretch) * elapsed:
+            return cores // 2
+        return min(cores, max_cores)
 
     def _reflow_update_persist_gap(self):
         # Runs once the previous commit is joined. The gap is the time it had before the pool was needed
@@ -2074,7 +2108,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         super().backward_prologue()
 
     def _state_commit_cpu_affinity_mask(self):
-        if self._state_commit_overlaps_forward:
+        # A paced commit keeps its cores for its whole run, forward and backward alike.
+        if self._state_commit_overlaps_forward or self._reflow_pacing is not None:
             return self._state_update_cpu_affinity_mask
         return self._state_backward_cpu_affinity_mask
 
@@ -2209,10 +2244,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             Not supporting closure.
         """
         self._wait_for_accum_gradient()
+        self._reflow_pace_persist()
         self._wait_for_pending_state_updates()
         self._reflow_update_persist_gap()
         self._reflow_search_observe()
-        self._reflow_adapt_persist_cores()
         self._pre_step()
         self._partition_all_parameters()
         # The backward epilogue orders the reductions. Missing gradients and NVMe subgroups
@@ -2289,8 +2324,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._submit_state_updates(resident_groups, combined_scale)
         # The next window's first pool task closes the gap this commit can use.
         self._reflow_window_first_task_at = None
-        self._reflow_main_sched_at_first_task = None
-        self._reflow_main_sched_at_commit = self._reflow_main_schedstat()
         if self._reflow_fused_enabled:
             self._reflow_plan_fused_window()
         if self._bucketwise_inflight_h2d_events:

@@ -3222,21 +3222,19 @@ def test_persist_ratio_clipped_search_moves_only_on_clipped_steps_while_the_back
     assert backward["current"] == 1.0  # the backward share was not moved by the clipped measurements
 
 
-def test_adaptive_commit_cores_follow_the_main_threads_wait():
-    """Half the forward-phase cores when the main thread waits for a CPU, grow back after quiet windows."""
-    fake = SimpleNamespace(_reflow_adaptive_cores={
-        "workers": list(range(2, 20)),
-        "count": 18,
-        "quiet": 0
-    },
-                           _state_update_cpu_affinity_mask=set(range(2, 20)))
-    adapt = ReflowOptimizer_Stage3._reflow_adapt_persist_cores_to
-    assert adapt(fake, 0.30) == 9 and fake._state_update_cpu_affinity_mask == set(range(11, 20))
-    assert adapt(fake, 0.20) == 4 and adapt(fake, 0.50) == 2 and adapt(fake, 0.90) == 2
-    for _ in range(9):
-        assert adapt(fake, 0.01) == 2
-    assert adapt(fake, 0.01) == 4  # the tenth quiet window doubles the cores back
-    assert adapt(fake, 0.10) == 4 and fake._reflow_adaptive_cores["quiet"] == 0  # neither shrink nor quiet
+def test_paced_commit_cores_follow_the_pool_slack():
+    """Half the cores while the slower commit still fits the pool's idle time; more cores once none is left."""
+    paced = ReflowOptimizer_Stage3._reflow_paced_cores
+    # 108 ms on 8 cores with 174 ms of slack: the 1.62x longer commit fits with margin.
+    assert paced(8, 0.108, 0.174, 8) == 4
+    assert paced(4, 0.150, 0.125, 8) == 2
+    # 240 ms on 2 cores with 50 ms of slack: no room for another halving, no reason to grow.
+    assert paced(2, 0.240, 0.050, 8) == 2
+    # No slack (a DRAM-bound step), or a commit still running at the next step: back toward every core.
+    assert paced(2, 0.240, 0.005, 8) == 4
+    assert paced(4, None, None, 8) == 8
+    assert paced(8, 0.331, 0.0, 8) == 8
+    assert paced(1, 0.400, 0.900, 8) == 1
 
 
 def get_fused_commit_config(reflow,
@@ -3373,8 +3371,8 @@ class TestReflowAdaptiveCommitCores(DistributedTest):
                                    config,
                                    batches,
                                    on_initialize=lambda engine: captured.setdefault("optimizer", engine.optimizer))
-        state = captured["optimizer"]._reflow_adaptive_cores
-        assert state is not None and 2 <= state["count"] <= len(state["workers"])
+        state = captured["optimizer"]._reflow_pacing
+        assert state is not None and 1 <= state["count"] <= len(state["workers"])
         for key in ("losses", "fp32_params"):
             for want, got in zip(expected[key], actual[key]):
                 assert torch.equal(want, got)

@@ -803,7 +803,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| Limit worker CPU IDs available to the background optimizer-state commit during forward. When unset, all worker CPUs are available. `"adaptive"` halves the count whenever the main thread spent more than 15% of the forward waiting for a CPU, and doubles it back after ten quiet steps. | `null` |
+| Limit worker CPU IDs available to the background optimizer-state commit during forward. When unset, all worker CPUs are available. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left. | `null` |
 
 ***state_update_backward_cores***: [integer or null]
 

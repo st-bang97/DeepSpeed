@@ -44,9 +44,9 @@ class ReflowConfig(DeepSpeedConfigModel):
 
     state_update_cores: Optional[Union[int, Literal["adaptive"]]] = None
     """Limit worker CPUs used by the background state commit during forward; ``None`` uses all worker CPUs.
-    ``"adaptive"`` starts with all of them and halves the count whenever the main thread spent more than
-    15% of the forward waiting for a CPU (a sign that the commit's threads crowd it out), growing back
-    after ten quiet steps."""
+    ``"adaptive"`` paces the commit: it runs on half the cores whenever the optimizer pool was idle long
+    enough in the last step for the slower commit to still fit, and gets cores back when the pool has no
+    idle time left. A commit on fewer cores takes less memory bandwidth away from the main thread."""
 
     state_update_backward_cores: Optional[int] = Field(None, ge=1)
     """Limit the state commit's backward CPU mask; ``None`` uses all worker CPUs."""
