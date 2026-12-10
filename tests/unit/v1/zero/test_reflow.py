@@ -3294,6 +3294,48 @@ class TestReflowFusedCommitMatchesZeroOffload(DistributedTest):
 
 
 @needs_gpu_accelerator
+class TestReflowBucketRemainderStartsReady(DistributedTest):
+    world_size = 1
+
+    def test_reduced_bucket_starts_ready_for_at_least_half_a_shard(self):
+        """A reduced bucket of this model holds one layer: more than half a shard, less than a whole one. Its Ready
+        starts with the bucket instead of waiting for the next bucket or for step(), and training still matches
+        ZeRO-Offload."""
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=3)
+        reduce_bucket_size = 1500
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, 1.0, reduce_bucket_size=reduce_bucket_size),
+                                     batches,
+                                     state_keys=FUSED_STATE_KEYS)
+        pending_after_backward = []
+
+        def watch_backward(engine):
+            optimizer, backward = engine.optimizer, engine.backward
+
+            def backward_then_record_pending(*args, **kwargs):
+                result = backward(*args, **kwargs)
+                optimizer._bucketwise_drain_enq_executor()
+                pending_after_backward.extend(optimizer._bucketwise_pending_elems_by_group)
+                return result
+
+            engine.backward = backward_then_record_pending
+
+        actual = train_and_collect(copy.deepcopy(model),
+                                   get_fused_commit_config(True, 1.0, reduce_bucket_size=reduce_bucket_size),
+                                   batches,
+                                   on_initialize=watch_backward,
+                                   state_keys=FUSED_STATE_KEYS)
+        # The shard is one reduce bucket here. Only a sub-group's remainder below half of it may wait for step().
+        assert pending_after_backward and 2 * max(pending_after_backward) < reduce_bucket_size
+        for key in ("losses", "fp32_params", *FUSED_STATE_KEYS):
+            for want, got in zip(expected[key], actual[key]):
+                assert torch.equal(want, got)
+
+
+@needs_gpu_accelerator
 class TestReflowFusedCommitSearch(DistributedTest):
     world_size = 1
 

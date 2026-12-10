@@ -278,6 +278,14 @@ accumulation, params on GPU, NVMe offload) logs a warning and falls back to the 
   run, and even a no-offload ZeRO-3 run, show the same forward fetch wait. Reflow does not add to it
   and cannot remove it — it is the ZeRO-3 structural floor (and the first forward layers' weights are
   finalized last, since backward runs in reverse, so there is no boundary window to prime them into).
+- **Ready takes a gradient once ZeRO has reduced its bucket.** `reduce_bucket_size` therefore decides
+  how early the CPU optimizer starts. A bucket that holds the whole model (the ZeRO default `5e8`
+  with a model below 500M parameters) hands every gradient over when backward ends, so the gradient
+  copies and Ready all run inside `step()`; Reflow logs a warning in that case. Each reduced bucket
+  also costs about a millisecond of backward on a launch-bound model, so very small buckets lose
+  again. Aim for about ten buckets per backward. OPT-350m (331M parameters), one RTX 5080, batch 4,
+  sequence length 2048, `gradient_clipping: 0.0`, iteration time: 488 ms at `4e8`, 435 ms at `1e8`,
+  418 ms at `5e7`, 419 ms at `2.5e7`, 430 ms at `1.25e7`, 466 ms at `6.25e6`.
 - **Single-GPU is the stress case.** With one GPU the optimizer is the *full* (unpartitioned) model
   and must hide inside a single backward, so the bucketwise CPU-Adam workers must run truly in
   parallel across the NUMA-local cores (see the mutex note under Correctness).
@@ -348,7 +356,9 @@ The implementation was built and hardened across many commits; the major themes:
 
 - **Bucketwise overlap** — run the CPU-Adam per gradient bucket during backward; decouple the
   per-shard size from `reduce_bucket_size` (a ~50M-element cap) so subgroups flush to the worker
-  mid-backward instead of waiting for the whole reduce bucket.
+  mid-backward instead of waiting for the whole reduce bucket. What a reduced bucket leaves below a
+  shard is flushed with that bucket once it is at least half a shard, instead of waiting for the
+  next bucket or for `step()`.
 - **Half-precision transfer & async state** — send grads to CPU in FP16/BF16 (promote in-kernel, so
   there is no CPU-side FP32 grad buffer); the foreground only generates the new FP16/BF16 params
   while the FP32-master + optimizer-state update runs on a background worker after the

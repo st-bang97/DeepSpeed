@@ -407,6 +407,16 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # backward, overlapping the CPU optimizer, instead of waiting for the whole reduce bucket.
         self._bucketwise_element_shard_size = min(getattr(self, 'reduce_bucket_size', _DEFAULT_BUCKETWISE_SHARD_ELEMS),
                                                   _DEFAULT_BUCKETWISE_SHARD_ELEMS)
+        # Ready takes gradients one reduced bucket at a time. A bucket that holds the whole model hands them over
+        # only when backward ends, which leaves the optimizer nothing of backward to overlap.
+        trainable_elements = sum(param.ds_numel for group in self.fp16_groups for param in group
+                                 if param.requires_grad)
+        one_bucket = self._bucketwise_element_shard_size < trainable_elements <= self.reduce_bucket_size
+        if one_bucket and dist.get_rank() == 0:
+            logger.warning(
+                f"Reflow: reduce_bucket_size ({self.reduce_bucket_size}) holds all {trainable_elements} trainable "
+                "elements, so their gradients reach the CPU optimizer only when backward ends. Set "
+                "reduce_bucket_size several times smaller than the model to let the optimizer overlap backward.")
         self._bucketwise_enqueue_lock = threading.Lock()
         self._bucketwise_last_copy_event_by_group = {}
         # First real (non-cancel) error raised by a bucketwise worker this iteration; step()
@@ -1691,18 +1701,14 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         ``ranges`` holds the argument tuples of ``_bucketwise_schedule_enqueue_range``; a job per parameter costs a
         Future and a queue hand-off each on the thread that drives backward.
         """
-        if not ranges:
+        if not ranges or not self.is_gradient_accumulation_boundary():
             return
         ranges = tuple(ranges)
-        if len(ranges) == 1:
-            self._bucketwise_schedule_enqueue_range(*ranges[0])
-            return
-        if not self.is_gradient_accumulation_boundary():
-            return
 
         def enqueue_all():
             for entry in ranges:
                 self._bucketwise_enqueue_range(*entry)
+            self._bucketwise_flush_bucket_remainder(dict.fromkeys(entry[0] for entry in ranges))
 
         enq_submit = getattr(self, "_bucketwise_enq_submit", None)
         if enq_submit is None:
@@ -1713,6 +1719,25 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         except Exception:
             self._bucketwise_drain_enq_executor()
             enqueue_all()
+
+    def _bucketwise_flush_bucket_remainder(self, sub_group_ids):
+        """Flush what a reduced bucket left below the shard threshold once that is at least half a shard.
+
+        Gradients arrive one reduced bucket at a time. A remainder held for the next bucket leaves the Ready
+        workers idle until then and joins that bucket's own work, and after the last bucket of a backward it only
+        starts inside ``step()``. A remainder below half a shard still waits, so small buckets do not turn into
+        one Ready batch each.
+        """
+        try:
+            with self._bucketwise_enqueue_lock:
+                for sub_group_id in sub_group_ids:
+                    if 2 * self._bucketwise_pending_elems_by_group[sub_group_id] >= self._bucketwise_element_shard_size:
+                        self._bucketwise_flush_group(sub_group_id,
+                                                     use_pending_buffer=True,
+                                                     combined_scale=self.loss_scale,
+                                                     already_locked=True)
+        except Exception as e:
+            self._record_bucketwise_worker_error(e)
 
     def _bucketwise_get_valid_partition_element_count(self, sub_group_id: int) -> int:
         """Return the flat-buffer bound, including padding between parameters."""
