@@ -3,8 +3,8 @@
 
 # DeepSpeed Team
 
-from pydantic import Field
-from typing import Literal, Optional
+from pydantic import Field, model_validator
+from typing import Literal, Optional, Union
 
 from deepspeed.runtime.config_utils import DeepSpeedConfigModel
 
@@ -47,3 +47,16 @@ class ReflowConfig(DeepSpeedConfigModel):
 
     state_update_backward_cores: Optional[int] = Field(None, ge=1)
     """Limit the state commit's backward CPU mask; ``None`` uses all worker CPUs."""
+
+    persist_ratio: Union[float, Literal["gap"]] = 1.0
+    """Share of the resident optimizer elements whose FP32 master and moments Persist commits after
+    ``step()``. The rest commit during backward in the pass that generates their low-precision weights,
+    which moves 28 instead of 16 + 26 bytes per element (Adam only). ``"gap"`` persists only what the
+    commit can finish between ``step()`` and the first optimizer work of the next step."""
+
+    @model_validator(mode="after")
+    def _check_persist_ratio(self):
+        ratio = self.persist_ratio
+        if ratio != "gap" and not 0.0 <= ratio <= 1.0:
+            raise ValueError(f"persist_ratio must be between 0 and 1 or 'gap', got {ratio}")
+        return self

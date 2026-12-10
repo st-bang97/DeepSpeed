@@ -445,6 +445,54 @@ def merge_contiguous_ranges(ranges):
     return merged
 
 
+def complement_ranges(total, spans):
+    """The parts of [0, total) outside the sorted, disjoint ``spans``."""
+    ranges = []
+    offset = 0
+    for start, size in spans:
+        if start > offset:
+            ranges.append((offset, start - offset))
+        offset = max(offset, start + size)
+    if offset < total:
+        ranges.append((offset, total - offset))
+    return ranges
+
+
+def intersect_ranges(spans, offset, size):
+    """The parts of the sorted, disjoint ``spans`` inside [offset, offset + size)."""
+    end = offset + size
+    ranges = []
+    for start, count in spans:
+        low, high = max(start, offset), min(start + count, end)
+        if low < high:
+            ranges.append((low, high - low))
+    return ranges
+
+
+def split_ready_range(offset, size, fused_from, committed):
+    """Cut a Ready range into ``(offset, size, kind)`` pieces by the kernel each needs.
+
+    Elements below ``fused_from`` stay a params-only ``"ready"`` pass that Persist completes later. From
+    ``fused_from`` on, the sorted, disjoint ``committed`` spans were committed at an earlier scale and
+    ``"rescale"``; the rest commit now (``"fused"``).
+    """
+    end = offset + size
+    if fused_from is None or fused_from >= end:
+        return [(offset, size, "ready")]
+    pieces = []
+    if offset < fused_from:
+        pieces.append((offset, fused_from - offset, "ready"))
+        offset = fused_from
+    for start, count in intersect_ranges(committed, offset, end - offset):
+        if start > offset:
+            pieces.append((offset, start - offset, "fused"))
+        pieces.append((start, count, "rescale"))
+        offset = start + count
+    if offset < end:
+        pieces.append((offset, end - offset, "fused"))
+    return pieces
+
+
 def iter_range_chunks(ranges, chunk_elems):
     """Split each contiguous range independently so DMA never crosses a gap between Ready weights."""
     for offset, size in ranges:

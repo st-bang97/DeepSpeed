@@ -74,6 +74,32 @@ def test_reflow_rejects_nonpositive_h2d_chunks(size):
         DeepSpeedConfig(minimal_reflow_config({"h2d_chunk_size_mib": size}))
 
 
+def test_reflow_persist_ratio_takes_a_share_or_gap():
+    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.persist_ratio == 1.0
+    assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio": 0.25})).zero_config.reflow.persist_ratio == 0.25
+    assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio": 0})).zero_config.reflow.persist_ratio == 0.0
+    assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio": "gap"})).zero_config.reflow.persist_ratio == "gap"
+
+
+@pytest.mark.parametrize("ratio", [-0.1, 1.5, "half"])
+def test_reflow_rejects_invalid_persist_ratio(ratio):
+    with pytest.raises(ValueError, match="persist_ratio"):
+        DeepSpeedConfig(minimal_reflow_config({"persist_ratio": ratio}))
+
+
+def test_split_ready_range_separates_persisted_committed_and_fresh_pieces():
+    assert reflow_utils.split_ready_range(0, 100, None, ()) == [(0, 100, "ready")]
+    assert reflow_utils.split_ready_range(0, 100, 100, ()) == [(0, 100, "ready")]
+    assert reflow_utils.split_ready_range(0, 100, 0, ()) == [(0, 100, "fused")]
+    committed = [(20, 20), (50, 10), (95, 10)]
+    assert reflow_utils.split_ready_range(10, 90, 30, committed) == [(10, 20, "ready"), (30, 10, "rescale"),
+                                                                     (40, 10, "fused"), (50, 10, "rescale"),
+                                                                     (60, 35, "fused"), (95, 5, "rescale")]
+    assert reflow_utils.complement_ranges(100, [(0, 10), (40, 20)]) == [(10, 30), (60, 40)]
+    assert reflow_utils.complement_ranges(100, [(0, 100)]) == []
+    assert reflow_utils.intersect_ranges(committed, 55, 50) == [(55, 5), (95, 10)]
+
+
 def test_cpu_placement_options_are_validated():
     options = {
         "main_thread_core_type": "physical",
@@ -737,6 +763,53 @@ class TestReflowSharedOptimizerWorker(DistributedTest):
                 with pytest.raises(RuntimeError, match="injected failure after CPU Ready store"):
                     engine.step()
             assert torch.equal(partition, expected)
+        finally:
+            engine.destroy()
+
+    def test_state_committing_work_finishes_after_cancel(self):
+        # A fused Ready that is cancelled still publishes every range: a partial commit could not be told
+        # apart from a complete one. A params-only Ready stays cancellable.
+        skip_if_reflow_training_unsupported()
+        accelerator = get_accelerator()
+        if accelerator.device_name() != "cuda":
+            pytest.skip("requires CUDA Ready transfers")
+        torch.manual_seed(8719)
+        model = SimpleModel(hidden_dim=16)
+        config = get_variant_config(True, "adam")
+        engine, opt, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        try:
+            cpu_opt = opt.optimizer
+            native = cpu_opt.ds_opt_adam
+            stream = accelerator.Stream()
+            size, chunk = 262151, 65536
+            master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+            args = (cpu_opt.opt_id, 1, 0.1, 0.8, 0.99, 1e-8, 0.01, True)
+            expected = [tensor.clone() for tensor in (master, momentum, variance)]
+            reference = torch.empty(size, dtype=torch.bfloat16)
+            native.reflow_adam_fused_step_halfgrad(*args, expected[0], grad, expected[1], expected[2], reference, 0.5,
+                                                   False, native.CommitLog(), 0)
+
+            destinations = [torch.full((size, ), -77, device=engine.device, dtype=torch.bfloat16) for _ in range(2)]
+            source = torch.empty(size, dtype=torch.bfloat16, pin_memory=True)
+            log = native.CommitLog()
+            fused = native.ReadyWork(destinations[0], stream, chunk, True)
+            native.reflow_adam_fused_step_halfgrad(*args, master, grad, momentum, variance, source, 0.5, False, log, 0,
+                                                   fused, 0)
+            plain = native.ReadyWork(destinations[1], stream, chunk)
+            plain_source = torch.empty(size, dtype=torch.bfloat16, pin_memory=True)
+            native.reflow_adam_update_params_halfgrad(*args, master.clone(), grad, momentum.clone(), variance.clone(),
+                                                      plain_source, 0.5, False, False, plain, 0)
+            stream.wait_stream(accelerator.current_stream())
+            for job in (fused, plain):
+                assert job.commits_state == (job is fused)
+                job.cancel()
+                job.run(lambda: None)
+            stream.synchronize()
+            assert torch.equal(destinations[0].cpu(), reference)
+            for got, want in zip((master, momentum, variance), expected):
+                assert torch.equal(got, want)
+            assert log.spans() == [(0, size)]
+            assert (destinations[1].cpu() == -77).all()
         finally:
             engine.destroy()
 
@@ -2887,3 +2960,366 @@ class TestReflowInvalidGradient(DistributedTest):
                     assert torch.equal(param, before_param)
         finally:
             engine.destroy()
+
+
+# --------------------------------------------------------------------------- #
+# Fused commit (persist_ratio below 1.0)
+# --------------------------------------------------------------------------- #
+FUSED_ADAM_ARGS = (0.1, 0.8, 0.99, 1e-8, 0.01)  # lr, beta1, beta2, eps, weight_decay
+
+
+def fused_kernel_inputs(size, dtype, seed=8719):
+    torch.manual_seed(seed)
+    master = torch.randn(size)
+    grad = torch.randn(size, dtype=dtype)
+    momentum = torch.randn(size)
+    variance = torch.rand(size)
+    return master, grad, momentum, variance
+
+
+@pytest.fixture
+def native_adam():
+    """The Reflow CPU Adam module with one optimizer registered for the test."""
+    if not deepspeed.ops.__compatible_ops__.get(ReflowCPUAdamBuilder.NAME, False):
+        pytest.skip("the ReFlow CPU Adam builder is not supported on this accelerator")
+    if ReflowCPUAdamBuilder().simd_width() not in ("-D__AVX512__", "-D__AVX256__"):
+        pytest.skip("the Reflow CPU optimizer requires AVX2 or AVX-512")
+    native = ReflowCPUAdamBuilder().load()
+    yield native
+
+
+@pytest.fixture(params=[True, False], ids=["adamw", "adam"])
+def fused_adam(native_adam, request):
+    opt_id = 9021
+    native_adam.reflow_create_adam(opt_id, *FUSED_ADAM_ARGS, request.param, False, -1)
+    try:
+        yield native_adam, (opt_id, 3, *FUSED_ADAM_ARGS, True)
+    finally:
+        native_adam.reflow_destroy_adam(opt_id)
+
+
+class TestReflowFusedCommitKernels:
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("maximize", [False, True])
+    def test_fused_commit_matches_ready_then_persist(self, fused_adam, dtype, maximize):
+        native, args = fused_adam
+        # Four commit blocks plus a scalar tail; the partition offset only moves the logged spans.
+        size, base, scale = 262151, 5, 0.5
+        master, grad, momentum, variance = fused_kernel_inputs(size, dtype)
+        expected = [tensor.clone() for tensor in (master, momentum, variance)]
+        ready_out = torch.empty(size, dtype=dtype)
+        native.reflow_adam_update_params_halfgrad(*args, expected[0], grad, expected[1], expected[2], ready_out, scale,
+                                                  False, maximize)
+        native.reflow_adam_update_state_halfgrad(*args, expected[0], grad, expected[1], expected[2], scale, False,
+                                                 maximize)
+
+        fused_out = torch.empty(size, dtype=dtype)
+        log = native.CommitLog()
+        native.reflow_adam_fused_step_halfgrad(*args, master, grad, momentum, variance, fused_out, scale, maximize,
+                                               log, base)
+        assert torch.equal(fused_out, ready_out)
+        for got, want in zip((master, momentum, variance), expected):
+            assert torch.equal(got, want)
+        assert log.spans() == [(base, size)]
+
+    def test_fused_commit_leaves_blocks_with_invalid_gradients_to_persist(self, fused_adam):
+        native, args = fused_adam
+        block = 65536
+        size, base, scale = 4 * block + 1000, 2 * block + 7, 1.0
+        master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+        invalid = (70000, size - 1)
+        grad[invalid[0]] = float("nan")
+        grad[invalid[1]] = float("inf")
+        original = [tensor.clone() for tensor in (master, momentum, variance)]
+        persisted = [tensor.clone() for tensor in (master, momentum, variance)]
+        ready_out = torch.empty(size, dtype=torch.bfloat16)
+        native.reflow_adam_update_params_halfgrad(*args, persisted[0], grad, persisted[1], persisted[2], ready_out,
+                                                  scale, False, False)
+        native.reflow_adam_update_state_halfgrad(*args, persisted[0], grad, persisted[1], persisted[2], scale, False,
+                                                 False)
+
+        fused_out = torch.empty(size, dtype=torch.bfloat16)
+        log = native.CommitLog()
+        native.reflow_adam_fused_step_halfgrad(*args, master, grad, momentum, variance, fused_out, scale, False, log,
+                                               base)
+        # The low-precision output is the params-only result everywhere, NaN included.
+        assert torch.equal(fused_out.view(torch.int16), ready_out.view(torch.int16))
+        committed = torch.zeros(size, dtype=torch.bool)
+        for start, count in log.spans():
+            committed[start - base:start - base + count] = True
+        assert not committed[list(invalid)].any()
+        assert (~committed).sum() <= 2 * block
+        for got, want, before in zip((master, momentum, variance), persisted, original):
+            assert torch.equal(got[committed], want[committed])
+            assert torch.equal(got[~committed], before[~committed])
+
+    @pytest.mark.parametrize("maximize", [False, True])
+    def test_rescale_moves_a_committed_step_to_the_new_scale(self, fused_adam, maximize):
+        native, args = fused_adam
+        size, old_scale, new_scale = 70001, 0.5, 2.0
+        master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+        fresh = [tensor.clone() for tensor in (master, momentum, variance)]
+        fresh_out = torch.empty(size, dtype=torch.bfloat16)
+        native.reflow_adam_fused_step_halfgrad(*args, fresh[0], grad, fresh[1], fresh[2], fresh_out, new_scale,
+                                               maximize, native.CommitLog(), 0)
+
+        out = torch.empty(size, dtype=torch.bfloat16)
+        native.reflow_adam_fused_step_halfgrad(*args, master, grad, momentum, variance, out, old_scale, maximize,
+                                               native.CommitLog(), 0)
+        native.reflow_adam_rescale_halfgrad(*args, master, grad, momentum, variance, out, old_scale, new_scale,
+                                            maximize)
+        for got, want in zip((master, momentum, variance), fresh):
+            torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(out.float(), fresh_out.float(), rtol=1e-2, atol=1e-3)
+
+    @pytest.mark.parametrize("maximize", [False, True])
+    def test_rollback_restores_the_state_before_a_committed_step(self, fused_adam, maximize):
+        native, args = fused_adam
+        size, scale = 70001, 0.5
+        master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+        original = [tensor.clone() for tensor in (master, momentum, variance)]
+        out = torch.empty(size, dtype=torch.bfloat16)
+        native.reflow_adam_fused_step_halfgrad(*args, master, grad, momentum, variance, out, scale, maximize,
+                                               native.CommitLog(), 0)
+        native.reflow_adam_rollback_halfgrad(*args, master, grad, momentum, variance, scale, maximize)
+        for got, want in zip((master, momentum, variance), original):
+            torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+    def test_commit_log_merges_adjacent_spans_and_erases_undone_ones(self, native_adam):
+        log = native_adam.CommitLog()
+        for start, size in ((10, 5), (0, 10), (20, 3), (30, 0)):
+            log.record(start, size)
+        assert log.spans() == [(0, 15), (20, 3)]
+        log.erase(12, 10)
+        assert log.spans() == [(0, 12), (22, 1)]
+        log.clear()
+        assert log.spans() == []
+
+
+def get_fused_commit_config(reflow, persist_ratio, precision="bf16", gradient_clipping=0.0):
+    config = get_variant_config(reflow, "adamw")
+    config["gradient_clipping"] = gradient_clipping
+    # Several subgroups, so the budget splits one of them and leaves others whole.
+    config["zero_optimization"]["sub_group_size"] = 1100
+    if precision == "fp16":
+        config["bf16"] = {"enabled": False}
+        config["fp16"] = {"enabled": True, "loss_scale": 0.5}
+    if reflow:
+        config["zero_optimization"]["reflow"] = {"persist_ratio": persist_ratio}
+    return config
+
+
+FUSED_STATE_KEYS = ("exp_avg", "exp_avg_sq")
+
+
+@pytest.mark.parametrize("persist_ratio", [0.0, 0.5])
+@pytest.mark.parametrize("precision", ["bf16", "fp16"])
+@needs_gpu_accelerator
+class TestReflowFusedCommitMatchesZeroOffload(DistributedTest):
+    world_size = [1, 2]
+
+    def test_training_matches(self, persist_ratio, precision):
+        skip_if_reflow_training_unsupported()
+        if precision == "fp16" and not get_accelerator().is_fp16_supported():
+            pytest.skip("the accelerator does not support FP16")
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=4, dtype=torch.float16 if precision == "fp16" else torch.bfloat16)
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, persist_ratio, precision),
+                                     batches,
+                                     state_keys=FUSED_STATE_KEYS)
+        plans = []
+        actual = train_and_collect(
+            copy.deepcopy(model),
+            get_fused_commit_config(True, persist_ratio, precision),
+            batches,
+            on_initialize=lambda engine: plans.append(list(engine.optimizer._reflow_fused_from)),
+            state_keys=FUSED_STATE_KEYS)
+        assert any(start is not None for start in plans[0])
+        assert expected["skipped_steps"] == actual["skipped_steps"] == 0
+        for key in ("losses", "fp32_params", *FUSED_STATE_KEYS):
+            for want, got in zip(expected[key], actual[key]):
+                assert torch.equal(want, got)
+
+
+@needs_gpu_accelerator
+class TestReflowFusedCommitGapBudget(DistributedTest):
+    world_size = 1
+
+    def test_budget_follows_the_measured_gap(self):
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=4)
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, "gap"),
+                                     batches,
+                                     state_keys=FUSED_STATE_KEYS)
+        captured = {}
+
+        def plant_measurements(engine):
+            # A commit that covers a third of the elements in the measured gap leaves the rest to backward.
+            optimizer = engine.optimizer
+            captured["optimizer"] = optimizer
+            optimizer._reflow_persist_gap = 1.0
+            optimizer._reflow_persist_rate = sum(optimizer._reflow_fusable_elements()) / 3
+            optimizer._reflow_plan_fused_window()
+            captured["plan"] = list(optimizer._reflow_fused_from)
+
+        actual = train_and_collect(copy.deepcopy(model),
+                                   get_fused_commit_config(True, "gap"),
+                                   batches,
+                                   on_initialize=plant_measurements,
+                                   state_keys=FUSED_STATE_KEYS)
+        assert any(start is not None for start in captured["plan"])
+        optimizer = captured["optimizer"]
+        assert optimizer._reflow_persist_gap != 1.0 and optimizer._reflow_persist_gap > 0
+        assert optimizer._reflow_persist_rate > 0
+        assert expected["skipped_steps"] == actual["skipped_steps"] == 0
+        for key in ("losses", "fp32_params", *FUSED_STATE_KEYS):
+            for want, got in zip(expected[key], actual[key]):
+                assert torch.equal(want, got)
+
+
+@pytest.mark.parametrize("persist_ratio", [0.0, 0.5])
+@needs_gpu_accelerator
+class TestReflowFusedCommitClipping(DistributedTest):
+    world_size = 1
+
+    def test_clipped_step_moves_committed_state_to_the_final_scale(self, persist_ratio):
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=1)
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, persist_ratio, gradient_clipping=0.1),
+                                     batches,
+                                     state_keys=FUSED_STATE_KEYS)
+        rescales = []
+        captured = {}
+
+        def count_rescales(engine):
+            native = engine.optimizer.optimizer.ds_opt_adam
+            captured["native"], captured["rescale"] = native, native.reflow_adam_rescale_halfgrad
+
+            def rescale(*args):
+                rescales.append(args)
+                return captured["rescale"](*args)
+
+            native.reflow_adam_rescale_halfgrad = rescale
+
+        try:
+            actual = train_and_collect(copy.deepcopy(model),
+                                       get_fused_commit_config(True, persist_ratio, gradient_clipping=0.1),
+                                       batches,
+                                       on_initialize=count_rescales,
+                                       state_keys=FUSED_STATE_KEYS)
+        finally:
+            if captured:
+                captured["native"].reflow_adam_rescale_halfgrad = captured["rescale"]
+        assert rescales, "the clipped step must move the committed state to the final scale"
+        assert expected["skipped_steps"] == actual["skipped_steps"] == 0
+        assert torch.equal(expected["losses"][0], actual["losses"][0])
+        # The one-pass rescale differs from a fresh step by rounding; the second moment of a first step
+        # is small against the term that is undone, so it carries the largest relative error.
+        tolerances = {"fp32_params": (1e-5, 1e-6), "exp_avg": (1e-5, 1e-6), "exp_avg_sq": (1e-3, 1e-9)}
+        for key, (rtol, atol) in tolerances.items():
+            for want, got in zip(expected[key], actual[key]):
+                torch.testing.assert_close(got, want, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp16"])
+@needs_gpu_accelerator
+class TestReflowFusedCommitSkippedStep(DistributedTest):
+    world_size = 1
+
+    def test_skipped_step_rolls_back_committed_state(self, precision):
+        skip_if_reflow_training_unsupported()
+        if precision == "fp16" and not get_accelerator().is_fp16_supported():
+            pytest.skip("the accelerator does not support FP16")
+        torch.manual_seed(1234)
+        config = get_fused_commit_config(True, 0.0, precision)
+        # Ready during backward, so the skipped step finds committed state to undo.
+        config["zero_optimization"]["reduce_bucket_size"] = 128
+        dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+        batches = make_batches(32, count=2, dtype=dtype)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        engine, optimizer, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        try:
+            params = list(engine.module.parameters())
+
+            def snapshot():
+                return ([safe_get_full_fp32_param(p).clone()
+                         for p in params], [safe_get_full_optimizer_state(p, "exp_avg").clone() for p in params],
+                        [safe_get_full_optimizer_state(p, "exp_avg_sq").clone() for p in params])
+
+            engine.backward(engine(*batches[0]))
+            engine.step()
+            before = snapshot()
+            before_steps = [int(state["step"]) for state in optimizer.optimizer.state.values()]
+            skipped_steps = engine.skipped_steps
+            engine.backward(engine(*batches[1]))
+            assert optimizer._reflow_fused_jobs, "backward must have committed state"
+            # An invalid gradient written through the local gradient API first undoes that parameter's
+            # commit; the overflow it causes undoes every other one.
+            edited = params[0]
+            safe_set_local_grad(edited, torch.full((edited.partition_numel(), ), float("nan"), device=engine.device))
+            engine.step()
+            assert engine.skipped_steps == skipped_steps + 1
+            assert [int(state["step"]) for state in optimizer.optimizer.state.values()] == before_steps
+            assert not optimizer._reflow_fused_jobs
+            for want_group, got_group in zip(before, snapshot()):
+                for want, got in zip(want_group, got_group):
+                    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+            with deepspeed.zero.GatheredParameters(params):
+                for param, master in zip(params, snapshot()[0]):
+                    assert torch.equal(param.detach().float(), master.to(dtype).float().view_as(param))
+        finally:
+            engine.destroy()
+
+
+@needs_gpu_accelerator
+class TestReflowFusedCommitReentrantGradients(DistributedTest):
+    world_size = 1
+
+    def test_second_gradient_replaces_a_committed_step(self):
+        skip_if_reflow_training_unsupported()
+
+        def run(reflow):
+            torch.manual_seed(1234)
+            model = ReentrantGradientModel()
+            config = get_fused_commit_config(reflow, 0.0)
+            config["zero_optimization"]["reduce_bucket_size"] = 256
+            engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+            try:
+                for step in range(3):
+                    torch.manual_seed(900 + step)
+                    inputs = torch.randn(2, 16, device=engine.device, dtype=torch.bfloat16)
+                    engine.backward(engine(inputs))
+                    engine.step()
+                return ([safe_get_full_fp32_param(p).clone() for p in engine.module.parameters()],
+                        [safe_get_full_optimizer_state(p, "exp_avg").clone() for p in engine.module.parameters()])
+            finally:
+                engine.destroy()
+
+        for expected_group, actual_group in zip(run(False), run(True)):
+            for want, got in zip(expected_group, actual_group):
+                torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+
+
+class TestReflowFusedCommitRequiresAdam(DistributedTest):
+    world_size = 1
+    non_daemonic_procs = True
+
+    def test_rejects_lion(self):
+        if not deepspeed.ops.__compatible_ops__.get(ReflowCPULionBuilder.NAME, False):
+            pytest.skip("the ReFlow CPU Lion builder is not supported on this accelerator")
+        if ReflowCPULionBuilder().simd_width() not in ("-D__AVX512__", "-D__AVX256__"):
+            pytest.skip("the Reflow CPU optimizer requires AVX2 or AVX-512")
+        model = SimpleModel(hidden_dim=16, nlayers=2)
+        config = get_variant_config(True, "lion")
+        config["zero_optimization"]["reflow"] = {"persist_ratio": 0.5}
+        with pytest.raises(ValueError, match="persist_ratio"):
+            deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)

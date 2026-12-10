@@ -740,7 +740,8 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
     "bucketwise_cores_per_worker": null,
     "h2d_chunk_size_mib": 16,
     "state_update_cores": null,
-    "state_update_backward_cores": null
+    "state_update_backward_cores": null,
+    "persist_ratio": 1.0
   }
 ```
 ***num_threads***: [integer or null]
@@ -808,6 +809,12 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 | Description | Default |
 | ----------- | ------- |
 | Limit the background state commit's worker CPU IDs during backward. When unset, all worker CPUs are available. Affinity changes take effect between commit slices. | `null` |
+
+***persist_ratio***: [number or "gap"]
+
+| Description | Default |
+| ----------- | ------- |
+| Share of the resident optimizer elements whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work. Requires Adam. | `1.0` |
 
 
 ### Asynchronous I/O

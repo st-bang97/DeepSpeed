@@ -7,6 +7,7 @@
 #include <c10/core/StreamGuard.h>
 #include <pybind11/functional.h>
 #include <torch/extension.h>
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -26,6 +27,69 @@
 #include <sched.h>
 #endif
 #include "reflow_cpu_affinity.h"
+
+// The element spans of a fused Ready whose FP32 master and moments were committed. Writers record
+// the blocks they committed; the blocks whose gradients were not finite are left to Persist.
+class ReflowCommitLog {
+public:
+    using Span = std::pair<size_t, size_t>;
+
+    void record(size_t start, size_t size)
+    {
+        if (!size) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        spans_.emplace_back(start, size);
+    }
+
+    // Sorted and merged.
+    std::vector<Span> spans() const
+    {
+        std::vector<Span> spans;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            spans = spans_;
+        }
+        std::sort(spans.begin(), spans.end());
+        std::vector<Span> merged;
+        for (const auto& span : spans) {
+            if (!merged.empty() && merged.back().first + merged.back().second == span.first) {
+                merged.back().second += span.second;
+            } else {
+                merged.push_back(span);
+            }
+        }
+        return merged;
+    }
+
+    // Forget the elements of [start, start + size): their commit was undone.
+    void erase(size_t start, size_t size)
+    {
+        if (!size) return;
+        const size_t stop = start + size;
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<Span> kept;
+        for (const auto& span : spans_) {
+            const size_t span_stop = span.first + span.second;
+            if (span_stop <= start || span.first >= stop) {
+                kept.push_back(span);
+                continue;
+            }
+            if (span.first < start) kept.emplace_back(span.first, start - span.first);
+            if (span_stop > stop) kept.emplace_back(stop, span_stop - stop);
+        }
+        spans_ = std::move(kept);
+    }
+
+    void clear()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        spans_.clear();
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<Span> spans_;
+};
 
 // A device event recorded after a gradient copy. The Ready writers query and wait on it
 // without the GIL, so a range starts as soon as its own copy has landed.
@@ -49,8 +113,16 @@ public:
     using Kernel = std::function<void(size_t, size_t)>;
     using Event = std::shared_ptr<ReflowReadyEvent>;
 
-    ReflowReadyWork(at::Tensor destination, c10::Stream stream, int64_t chunk_elems)
-        : destination_(destination.detach()), stream_(stream), chunk_elems_(chunk_elems)
+    // A work that commits optimizer state finishes every chunk once it has started: a partial
+    // commit could not be told apart from a complete one. Only a failure stops it.
+    ReflowReadyWork(at::Tensor destination,
+                    c10::Stream stream,
+                    int64_t chunk_elems,
+                    bool commits_state = false)
+        : destination_(destination.detach()),
+          stream_(stream),
+          chunk_elems_(chunk_elems),
+          commits_state_(commits_state)
     {
         TORCH_CHECK(chunk_elems > 0 && destination_.dim() == 1 && destination_.is_contiguous() &&
                     destination_.device() == stream.device());
@@ -85,6 +157,13 @@ public:
 
     void cancel() { cancelled_.store(true, std::memory_order_release); }
     bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+    // Whether writers stop walking this work: always after a failure, otherwise on cancellation
+    // unless the work commits state.
+    bool halted() const
+    {
+        return failed_.load(std::memory_order_acquire) || (!commits_state_ && cancelled());
+    }
+    bool commits_state() const { return commits_state_; }
     bool done() const { return done_.load(std::memory_order_acquire); }
     const c10::Stream& stream() const { return stream_; }
 
@@ -113,9 +192,9 @@ public:
             // Cancelling the head of a standalone chain stops the whole team, as before.
             c10::OptionalStreamGuard copy_stream;
             ReflowReadyWork* work = this;
-            while (work && !cancelled()) {
+            while (work && !halted()) {
                 auto prepare_next = [&] {
-                    if (cancelled() || work->cancelled()) return;
+                    if (halted() || work->halted()) return;
                     try {
                         auto next = take_next();
                         if (next) {
@@ -132,7 +211,7 @@ public:
                 };
                 try {
                     for (auto& chunk : work->chunks_) {
-                        if (cancelled() || work->cancelled()) break;
+                        if (halted() || work->halted()) break;
                         if (!work->process_chunk(chunk, writer, team, copy_stream)) continue;
                         // Prepare one independent successor during the remaining CPU work.
                         if (&chunk == &work->chunks_.front() && work->chunks_.size() > 1)
@@ -170,7 +249,7 @@ public:
     {
         try {
             for (auto& chunk : chunks_) {
-                if (cancelled()) break;
+                if (halted()) break;
                 process_chunk(chunk, writer, team, copy_stream);
             }
         } catch (...) {
@@ -187,6 +266,7 @@ public:
             std::lock_guard<std::mutex> lock(done_mutex_);
             if (!failure_) failure_ = std::current_exception();
         }
+        failed_.store(true, std::memory_order_release);
         cancel();
     }
     // Force completion of work no writer will walk any more (engine shutdown).
@@ -268,17 +348,17 @@ private:
                 if (range.event) range.event->synchronize();
                 range.ready.store(true, std::memory_order_release);
             } else {
-                while (!range.ready.load(std::memory_order_acquire) && !cancelled()) {
+                while (!range.ready.load(std::memory_order_acquire) && !halted()) {
 #if defined(__AVX512__) || defined(__AVX256__)
                     _mm_pause();
 #else
                     std::this_thread::yield();
 #endif
                 }
-                if (cancelled()) return false;
+                if (halted()) return false;
             }
         }
-        if (!chunk.write_partition(range.kernel, writer, team) || cancelled()) return false;
+        if (!chunk.write_partition(range.kernel, writer, team) || halted()) return false;
         // A writer lives across works; follow the stream of the work it is on.
         if (!copy_stream.current_stream() || *copy_stream.current_stream() != stream_)
             copy_stream.reset_stream(stream_);
@@ -301,7 +381,9 @@ private:
     int threads_ = 1;
     std::deque<Range> ranges_;
     std::deque<Chunk> chunks_;
+    bool commits_state_ = false;
     std::atomic<bool> cancelled_{false};
+    std::atomic<bool> failed_{false};
     std::atomic<size_t> writers_left_{0};
     std::atomic<bool> done_{false};
     std::mutex done_mutex_;
@@ -446,11 +528,20 @@ inline void bind_reflow_ready_work(pybind11::module_& module)
              &ReflowReadyEvent::synchronize,
              pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait", &ReflowReadyEvent::wait);
+    pybind11::class_<ReflowCommitLog, std::shared_ptr<ReflowCommitLog>>(
+        module, "CommitLog", pybind11::module_local())
+        .def(pybind11::init<>())
+        .def("record", &ReflowCommitLog::record)
+        .def("spans", &ReflowCommitLog::spans)
+        .def("erase", &ReflowCommitLog::erase)
+        .def("clear", &ReflowCommitLog::clear);
     pybind11::class_<ReflowReadyWork, ReflowReadyWork::Work>(
         module, "ReadyWork", pybind11::module_local())
         .def(pybind11::init<at::Tensor, c10::Stream, int64_t>())
+        .def(pybind11::init<at::Tensor, c10::Stream, int64_t, bool>())
         .def("cancel", &ReflowReadyWork::cancel)
         .def("done", &ReflowReadyWork::done)
+        .def_property_readonly("commits_state", &ReflowReadyWork::commits_state)
         .def("run", &ReflowReadyWork::run, pybind11::call_guard<pybind11::gil_scoped_release>());
     pybind11::class_<ReflowReadyEngine, std::shared_ptr<ReflowReadyEngine>>(
         module, "ReadyEngine", pybind11::module_local())

@@ -107,4 +107,55 @@ inline void reflow_simd_load(AVX_Data* dst, T* src)
 {
     simd_load<span>(dst, src);
 }
+
+// dst = a - b
+template <int span>
+inline void reflow_simd_sub(AVX_Data* dst, AVX_Data* a, AVX_Data* b)
+{
+#pragma unroll
+    for (size_t i = 0; i < span; ++i) {
+#if defined(__AVX512__)
+        dst[i].data = _mm512_sub_ps(a[i].data, b[i].data);
+#else
+        dst[i].data = _mm256_sub_ps(a[i].data, b[i].data);
+#endif
+    }
+}
+
+// dst = max(0, dst); a NaN lane stays NaN, like std::max(x, 0.0f).
+template <int span>
+inline void reflow_simd_clamp_nonnegative(AVX_Data* dst)
+{
+    AVX_Data zero;
+    zero.data = SIMD_SET(0.0f);
+#pragma unroll
+    for (size_t i = 0; i < span; ++i) {
+#if defined(__AVX512__)
+        dst[i].data = _mm512_max_ps(zero.data, dst[i].data);
+#else
+        dst[i].data = _mm256_max_ps(zero.data, dst[i].data);
+#endif
+    }
+}
+
+// True when every lane holds a finite value: the exponent bits are not all ones. An integer test
+// does not depend on the floating-point environment.
+template <int span>
+inline bool reflow_simd_all_finite(AVX_Data* x)
+{
+    for (size_t i = 0; i < span; ++i) {
+#if defined(__AVX512__)
+        __m512i magnitude =
+            _mm512_and_si512(_mm512_castps_si512(x[i].data), _mm512_set1_epi32(0x7fffffff));
+        if (_mm512_cmplt_epi32_mask(magnitude, _mm512_set1_epi32(0x7f800000)) != 0xFFFF)
+            return false;
+#else
+        __m256i magnitude =
+            _mm256_and_si256(_mm256_castps_si256(x[i].data), _mm256_set1_epi32(0x7fffffff));
+        __m256i finite = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x7f800000), magnitude);
+        if (_mm256_movemask_ps(_mm256_castsi256_ps(finite)) != 0xFF) return false;
+#endif
+    }
+    return true;
+}
 #endif

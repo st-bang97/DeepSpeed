@@ -80,6 +80,21 @@ fork or join between jobs. A range starts as soon as its own gradient copy has l
 writers check through a native event without the GIL. Each bucketwise team uses its
 NUMA-local CPU mask, and a worker restores that mask after running Persist.
 
+With `persist_ratio` below `1.0`, the Ready pass of the highest subgroups also stores the FP32 master
+and the moments (a fused commit: 28 bytes per element in one pass instead of 16 for Ready plus 26 for
+Persist), and Persist covers only the remaining elements. Persist keeps the lowest offsets of the
+lowest subgroups, whose gradients arrive last and whose Ready therefore has the least backward left
+to hide behind. A fused Ready logs the element spans it committed, in blocks of 65536 elements whose
+gradients are all finite; a block with a non-finite gradient only generates the low-precision weights
+and is left to the overflow handling. A clipped or rescaled step moves the committed spans to the
+final scale in one pass that undoes and redoes the Adam update from the stored gradient. An
+overflow, a mid-window `zero_grad()`, a reentrant gradient or a gradient edit rolls the committed
+spans back before the gradient is replaced. Both differ from a fresh update by floating-point
+rounding; the second moment of a first step (no earlier moment to dominate) carries the largest
+relative error, about 3e-8 times the square of the scale ratio. `"gap"` measures the Persist
+throughput and the time between a commit's start and the next step's first optimizer work, and
+persists only as many elements as fit in that gap; the first two steps persist everything.
+
 ---
 
 ## Components
@@ -177,6 +192,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |
 | `state_update_cores` | `null` | Caps the worker CPU IDs used by the state commit during forward; `null` uses all worker CPUs. |
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |
+| `persist_ratio` | `1.0` | Share of the resident optimizer elements Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` persists only what the commit can finish before the next step's first optimizer work. Adam only. |
 
 For example, this reserves one physical main core, uses its SMT siblings for the main thread,
 and keeps optimizer pool threads on fixed CPU masks:
@@ -259,6 +275,9 @@ accumulation, params on GPU, NVMe offload) logs a warning and falls back to the 
   its CPU team in each phase. A Ready team with disjoint CPUs can start once its subgroup is
   committed. Teams whose CPUs overlap either commit mask resume after the batch finishes.
   GPU backward and gradient transfers can continue during the commit.
+- **A fused commit changes what is visible between backward and `step()`.** With `persist_ratio`
+  below `1.0`, the FP32 master and the moments of ranges that a fused Ready has committed already
+  show the new step's values before `step()` returns; the rest still hold the previous step.
 - **Gradient clipping re-runs the update inside `step()`.** The bucketwise workers apply the update
   during backward, before the global grad norm is known. On a clipped step, `step()` waits for
   preview copies to finish before reusing their output buffers. It generates every range with the
