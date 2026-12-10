@@ -100,6 +100,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_fused_from = []
         self._reflow_fused_from_clipped = []
         self._reflow_fused_boundary_align = 128
+        # Whether a parameter's partition on this rank holds real data; fixed after construction.
+        self._reflow_real_data_params = {}
         # One multi-tensor norm per bucket instead of a copy and four launches per parameter on the autograd thread.
         self._reflow_batched_norms = self._reflow_probe_batched_norms()
         self._reflow_commit_logs = []
@@ -780,21 +782,55 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
     @instrument_w_nvtx
     def partition_grads(self, params_to_release: List[Parameter], grad_partitions: List[Tensor]) -> None:
-        buffers = []
-
-        # Cache loop-invariant values (avoid repeated getattr/property/C++ binding calls).
+        if not params_to_release:
+            return []
         is_boundary = self.is_gradient_accumulation_boundary()
         copy_grad_stream = self.copy_grad_stream
         current_stream = get_accelerator().current_stream()
+        batched_norms = [] if is_boundary and self._reflow_batched_norms else None
+        # Every gradient of the bucket goes to the host on the copy stream. Unless something in the loop has to run
+        # on the reduction stream (a dtype cast, the FP16 overflow scan, a checkpoint clone, a per-parameter norm),
+        # the whole loop runs inside one copy-stream scope instead of entering one per parameter.
+        seen = self._reflow_boundary_grad_ids
+        one_scope = (
+            copy_grad_stream != current_stream and not get_accelerator().is_synchronized_device()
+            and self.dtype != torch.float16 and not self._reflow_checkpoint_visits
+            and (batched_norms is not None or not is_boundary) and all(part.dtype == self.gradient_accumulation_dtype
+                                                                       for part in grad_partitions)
+            # A second gradient of a parameter joins Ready work and may publish a staged preview.
+            and not (seen and any(self.get_param_id(param) in seen for param in params_to_release)))
+        enqueues = []
+        try:
+            if one_scope:
+                with get_accelerator().stream(copy_grad_stream):
+                    buffers = self._partition_bucket_grads(params_to_release, grad_partitions, current_stream,
+                                                           is_boundary, batched_norms, enqueues, nullcontext)
+            else:
+                buffers = self._partition_bucket_grads(params_to_release, grad_partitions, current_stream, is_boundary,
+                                                       batched_norms, enqueues,
+                                                       lambda: get_accelerator().stream(copy_grad_stream))
+        finally:
+            # One job of the enqueue thread takes the bucket's ranges, in order.
+            self._bucketwise_schedule_enqueue_ranges(enqueues)
+        if batched_norms:
+            norms = torch._foreach_norm([view for _, view in batched_norms], 2, dtype=get_norm_dtype())
+            for (param_id, _), norm in zip(batched_norms, norms):
+                self.norm_for_param_grads[param_id] = norm
+        return buffers
+
+    def _partition_bucket_grads(self, params_to_release, grad_partitions, current_stream, is_boundary, batched_norms,
+                                enqueues, copy_scope):
+        """Copy one reduced bucket's gradients to their host slots; collect their Ready ranges in ``enqueues``."""
+        buffers = []
+
+        # Cache loop-invariant values (avoid repeated getattr/property/C++ binding calls).
+        copy_grad_stream = self.copy_grad_stream
         stream_needs_sync = copy_grad_stream != current_stream
         is_sync_device = get_accelerator().is_synchronized_device()
         accumulate_submit = getattr(self, "_bucketwise_update_submit", None)
-        if not params_to_release:
-            return buffers
         comm_dtype = self.get_param_comm_dtype(params_to_release[0])
         bucket = self.ipg_buckets[comm_dtype]
         norm_staging = self._unused_ipg_buffer(bucket, get_norm_dtype()) if is_boundary else None
-        batched_norms = [] if is_boundary and self._reflow_batched_norms else None
         accum_staging = None
         ipg_storage = None
         if stream_needs_sync and bucket.buffer is not None:
@@ -808,7 +844,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         for param, grad_partition in zip(params_to_release, grad_partitions):
             copy_event = None
 
-            contains_real_data = param.partition_numel() * self._get_param_partition_rank(param) < param.ds_numel
+            param_id = self.get_param_id(param)
+            contains_real_data = self._reflow_real_data_params.get(param_id)
+            if contains_real_data is None:
+                contains_real_data = param.partition_numel() * self._get_param_partition_rank(param) < param.ds_numel
+                self._reflow_real_data_params[param_id] = contains_real_data
             if not contains_real_data:
                 param.grad = None
                 continue
@@ -817,7 +857,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             grad_buffer = grad_partition
             buffers.append(grad_buffer)
 
-            param_id = self.get_param_id(param)
             grad_position_entry = self.grad_position[param_id]
             sub_group_id, dest_offset, _ = grad_position_entry
             checkpoint_step, shared = self._reflow_checkpoint_visits.get(param_id, (None, False))
@@ -833,6 +872,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if is_boundary and param_id in self._reflow_boundary_grad_ids:
                 # A reentrant backward can submit a second gradient after Ready has
                 # started reading this range. Finish that use before replacing it.
+                self._bucketwise_schedule_enqueue_ranges(enqueues)
+                enqueues.clear()
                 self._bucketwise_drain_enq_executor()
                 clipped_range = self._bucketwise_clip_range_to_valid_partition(sub_group_id, dest_offset,
                                                                                grad_partition.numel())
@@ -882,7 +923,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 pending_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=True)
                 pending_slice = pending_buffer.narrow(0, dest_offset, grad_numel)
 
-                with get_accelerator().stream(copy_grad_stream):
+                with copy_scope():
                     pending_slice.copy_(converted_grad.view(pending_slice.shape), non_blocking=True)
                     if enqueue_ready or reads_ipg:
                         copy_event = self._new_copy_event(copy_grad_stream)
@@ -906,7 +947,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     use_bucket_staging = accum_staging is not None and grad_numel <= accum_staging.numel()
                     # The norm only needs the sum. The next bucket write must also wait for its D2H copy.
                     staging_read_needs_event = use_bucket_staging and stream_needs_sync
-                    with get_accelerator().stream(copy_grad_stream):
+                    with copy_scope():
                         if use_bucket_staging:
                             accum_gpu = accum_staging[:grad_numel]
                             accum_staging = accum_staging[grad_numel:]
@@ -938,7 +979,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     src_slice = active_buffer.narrow(0, dest_offset, grad_numel)
                     pending_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=True)
                     dst_slice = pending_buffer.narrow(0, dest_offset, grad_numel)
-                    with get_accelerator().stream(copy_grad_stream):
+                    with copy_scope():
                         src_slice.copy_(converted_grad.view(src_slice.shape), non_blocking=True)
                     copy_event = self._new_copy_event(copy_grad_stream)
                     if reads_ipg:
@@ -963,8 +1004,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 if boundary_grad:
                     self._reflow_boundary_grad_ids.add(param_id)
                 if enqueue_ready:
-                    self._bucketwise_schedule_enqueue_range(sub_group_id, dest_offset, grad_numel, copy_event,
-                                                            stage_checkpoint)
+                    enqueues.append((sub_group_id, dest_offset, grad_numel, copy_event, stage_checkpoint))
                 if batched_norms is not None:
                     # Norms run together after the loop, still on the bucket's producer stream before its next write.
                     batched_norms.append((param_id, grad_buffer.view(-1)))
@@ -985,10 +1025,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     converted_grad.record_stream(copy_grad_stream)
             param.grad = None
 
-        if batched_norms:
-            norms = torch._foreach_norm([view for _, view in batched_norms], 2, dtype=get_norm_dtype())
-            for (param_id, _), norm in zip(batched_norms, norms):
-                self.norm_for_param_grads[param_id] = norm
         return buffers
 
     @staticmethod
@@ -1648,6 +1684,35 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         except Exception:
             self._bucketwise_drain_enq_executor()
             self._bucketwise_enqueue_range(sub_group_id, dest_offset, num_elements, copy_event, stage_checkpoint)
+
+    def _bucketwise_schedule_enqueue_ranges(self, ranges):
+        """Schedule the range enqueues of one reduced bucket, in order, as a single job of the enqueue thread.
+
+        ``ranges`` holds the argument tuples of ``_bucketwise_schedule_enqueue_range``; a job per parameter costs a
+        Future and a queue hand-off each on the thread that drives backward.
+        """
+        if not ranges:
+            return
+        ranges = tuple(ranges)
+        if len(ranges) == 1:
+            self._bucketwise_schedule_enqueue_range(*ranges[0])
+            return
+        if not self.is_gradient_accumulation_boundary():
+            return
+
+        def enqueue_all():
+            for entry in ranges:
+                self._bucketwise_enqueue_range(*entry)
+
+        enq_submit = getattr(self, "_bucketwise_enq_submit", None)
+        if enq_submit is None:
+            enqueue_all()
+            return
+        try:
+            self._last_enqueue_future = enq_submit(enqueue_all)
+        except Exception:
+            self._bucketwise_drain_enq_executor()
+            enqueue_all()
 
     def _bucketwise_get_valid_partition_element_count(self, sub_group_id: int) -> int:
         """Return the flat-buffer bound, including padding between parameters."""
