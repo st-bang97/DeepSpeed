@@ -189,12 +189,17 @@ public:
 #endif
 #pragma omp single
             begin(team);
-            // Cancelling the head of a standalone chain stops the whole team, as before.
+            // Cancelling the head of a standalone chain stops its params-only works, as before;
+            // a work that commits state always completes once admitted.
+            auto stopped = [&](const ReflowReadyWork* w) {
+                return w->halted() || failed_.load(std::memory_order_acquire) ||
+                       (cancelled() && !w->commits_state());
+            };
             c10::OptionalStreamGuard copy_stream;
             ReflowReadyWork* work = this;
-            while (work && !halted()) {
+            while (work && !stopped(work)) {
                 auto prepare_next = [&] {
-                    if (halted() || work->halted()) return;
+                    if (stopped(work)) return;
                     try {
                         auto next = take_next();
                         if (next) {
@@ -211,7 +216,7 @@ public:
                 };
                 try {
                     for (auto& chunk : work->chunks_) {
-                        if (halted() || work->halted()) break;
+                        if (stopped(work)) break;
                         if (!work->process_chunk(chunk, writer, team, copy_stream)) continue;
                         // Prepare one independent successor during the remaining CPU work.
                         if (&chunk == &work->chunks_.front() && work->chunks_.size() > 1)

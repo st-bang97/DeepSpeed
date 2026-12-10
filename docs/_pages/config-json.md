@@ -741,7 +741,8 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
     "h2d_chunk_size_mib": 16,
     "state_update_cores": null,
     "state_update_backward_cores": null,
-    "persist_ratio": 1.0
+    "persist_ratio": 1.0,
+    "persist_ratio_clipped": null
   }
 ```
 ***num_threads***: [integer or null]
@@ -814,7 +815,13 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| Share of the resident optimizer elements whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work. Requires Adam. | `1.0` |
+| Share of the resident optimizer elements whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work. Applies to Adam; Lion keeps every element on Persist. | `1.0` |
+
+***persist_ratio_clipped***: [number, "gap" or null]
+
+| Description | Default |
+| ----------- | ------- |
+| The share Persist keeps on a step whose final gradient scale differs from the preview (gradient clipping or a loss-scale change). That step reruns every range inside `step()`, with no backward left to overlap, so a smaller share commits more state in that pass. `null` uses `persist_ratio`. | `null` |
 
 
 ### Asynchronous I/O

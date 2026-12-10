@@ -63,9 +63,15 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                for param in module.parameters()):
             raise ValueError("Reflow requires FP16 or BF16 model parameters; FP32 model parameters "
                              "are not supported.")
-        if reflow_config.persist_ratio != 1.0 and hasattr(init_optimizer, "ds_opt_lion"):
-            raise ValueError("zero_optimization.reflow.persist_ratio below 1.0 requires Adam; ReflowCPULion has no "
-                             "fused commit.")
+        clipped = reflow_config.persist_ratio_clipped
+        ratios = (reflow_config.persist_ratio, reflow_config.persist_ratio if clipped is None else clipped)
+        if hasattr(init_optimizer, "ds_opt_lion") and any(ratio != 1.0 for ratio in ratios):
+            logger.warning("zero_optimization.reflow.persist_ratio applies to Adam; ReflowCPULion has no fused "
+                           "commit, so Persist keeps every element.")
+            ratios = (1.0, 1.0)
+        # (backward window, final pass of a clipped or rescaled step)
+        self._reflow_persist_ratios = ratios
+        self._reflow_fused_enabled = any(ratio != 1.0 for ratio in ratios)
         self._reflow_config = reflow_config
         # These attributes must exist before super().__init__ runs: the parent constructor
         # calls initialize_optimizer_states, which sizes the Reflow gradient slots.
@@ -84,6 +90,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._main_thread_affinity = None
         # Fused commit bookkeeping for one gradient window; sized by _reflow_setup_persist_budget.
         self._reflow_fused_from = []
+        self._reflow_fused_from_clipped = []
+        self._reflow_fused_boundary_align = 128
         self._reflow_commit_logs = []
         self._reflow_fused_jobs = {}
         self._reflow_persist_rate = None
@@ -1112,8 +1120,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
     def _reflow_setup_persist_budget(self):
         num_groups = len(self.fp16_groups)
         self._reflow_fused_from = [None] * num_groups
+        self._reflow_fused_from_clipped = [None] * num_groups
         self._reflow_commit_logs = [None] * num_groups
-        if self._reflow_config.persist_ratio != 1.0:
+        if self._reflow_fused_enabled:
             self._reflow_plan_fused_window()
 
     def _reflow_fusable_elements(self):
@@ -1131,11 +1140,21 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         Persist keeps the lowest offsets of the lowest subgroups: their gradients arrive last, so their Ready
         has the least backward left to hide behind and stays the shorter params-only pass. The budget is the
         configured share of the resident elements or, in ``"gap"`` mode, what the commit can finish between
-        step() and the first pool task of the next step.
+        step() and the first pool task of the next step. A clipped or rescaled step reruns every range inside
+        step(), with no backward left to overlap, so its final pass has its own share (persist_ratio_clipped).
         """
         counts = self._reflow_fusable_elements()
+        backward, clipped = self._reflow_persist_ratios
+        self._reflow_fused_from, fused = self._reflow_plan_boundaries(counts, backward)
+        self._reflow_fused_from_clipped, fused_clipped = self._reflow_plan_boundaries(counts, clipped)
+        if (fused or fused_clipped) and not self._reflow_plan_logged and dist.get_rank() == 0:
+            self._reflow_plan_logged = True
+            logger.info(f"Reflow commits {fused} of {sum(counts)} optimizer elements during backward and "
+                        f"{fused_clipped} in the final pass of a clipped step; Persist covers the rest "
+                        f"(persist_ratio={backward}, persist_ratio_clipped={clipped}).")
+
+    def _reflow_plan_boundaries(self, counts, ratio):
         total = sum(counts)
-        ratio = self._reflow_config.persist_ratio
         if ratio != "gap":
             budget = int(total * ratio)
         elif self._reflow_persist_gap is None or self._reflow_persist_rate is None:
@@ -1146,15 +1165,15 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         fused = 0
         for sub_group_id, count in enumerate(counts):
             persisted = min(count, budget)
+            if persisted < count:
+                # Keep the boundary on a writer block so neither side gets a scalar tail inside the partition;
+                # a kernel then rounds exactly like one pass over the whole partition.
+                persisted -= persisted % self._reflow_fused_boundary_align
             budget -= persisted
             if persisted < count:
                 fused_from[sub_group_id] = persisted
                 fused += count - persisted
-        self._reflow_fused_from = fused_from
-        if fused and not self._reflow_plan_logged and dist.get_rank() == 0:
-            self._reflow_plan_logged = True
-            logger.info(f"Reflow commits {fused} of {total} optimizer elements during backward; "
-                        f"Persist covers the rest (persist_ratio={ratio}).")
+        return fused_from, fused
 
     def _reflow_record_persist_rate(self, persisted, elapsed):
         if persisted <= 0 or elapsed <= 0:
@@ -1168,7 +1187,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # again; it is consumed here so a step without a commit does not reuse it.
         started, first = self._reflow_commit_started_at, self._reflow_window_first_task_at
         self._reflow_commit_started_at = None
-        if started is None or first is None or first <= started:
+        if started is None:
+            return
+        if first is None:
+            # No Ready ran during backward (everything flushes at step), so the pool is needed from here on.
+            first = time.perf_counter()
+        if first <= started:
             return
         gap = first - started
         previous = self._reflow_persist_gap
@@ -1187,14 +1211,21 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         job = self._reflow_fused_jobs.get(sub_group_id)
         if job is None:
             keys = ("grad_buffer_index", "target_step", "lr", "betas", "eps", "weight_decay", "bias_correction",
-                    "maximize")
+                    "maximize", "combined_scale")
             job = self._reflow_fused_jobs[sub_group_id] = {key: work_item[key] for key in keys}
         elif rescale:
-            # Spans committed at the preview scale move to the final scale in this pass.
+            # Spans committed at the preview scale move to the final scale in this pass. Every shard of
+            # the pass starts from that scale; _reflow_finish_rescale_pass moves the job once it is submitted.
             work_item["committed"] = log.spans()
             work_item["rescale_from"] = job["combined_scale"]
-        job["combined_scale"] = work_item["combined_scale"]
+        else:
+            job["combined_scale"] = work_item["combined_scale"]
         work_item["commit_log"] = log
+
+    def _reflow_finish_rescale_pass(self, combined_scale):
+        """After a full-partition rescale pass every committed span is at the final scale."""
+        for job in self._reflow_fused_jobs.values():
+            job["combined_scale"] = combined_scale
 
     def _reflow_adam_ready_piece(self, native, work_item, kind, start, slices, deferred):
         beta1, beta2 = work_item["betas"]
@@ -1692,7 +1723,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 "eps": group.get("eps", 0.0),
                 "bias_correction": group.get("bias_correction", True),
                 "maximize": group.get("maximize", False),
-                "fused_from": self._reflow_fused_from[sub_group_id],
+                "fused_from": (self._reflow_fused_from_clipped if rescale else self._reflow_fused_from)[sub_group_id],
                 "commit_log": None,
                 "committed": (),
                 "rescale_from": None,
@@ -1860,6 +1891,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                                              use_pending_buffer=False,
                                              combined_scale=combined_scale,
                                              rescale=rescale)
+        if rescale:
+            self._reflow_finish_rescale_pass(combined_scale)
 
     def backward_prologue(self):
         # The pending state commit no longer overlaps a forward, so let it use every worker core.
@@ -2079,7 +2112,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._submit_state_updates(resident_groups, combined_scale)
         # The next window's first pool task closes the gap this commit can use.
         self._reflow_window_first_task_at = None
-        if self._reflow_config.persist_ratio != 1.0:
+        if self._reflow_fused_enabled:
             self._reflow_plan_fused_window()
         if self._bucketwise_inflight_h2d_events:
             # Host completion covers every reader. In asynchronous mode the next forward's
@@ -2249,9 +2282,18 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
     def _write_gradient_partition(self, param_id, gradient, rounded):
         # Compute the norm from the rounded values that Ready and Persist will actually read.
         norm = self._constant_buffered_norm2(rounded.to(get_accelerator().current_device_name()))
-        # A fused Ready may have committed this range from the gradient about to be replaced.
+        # The caller joined the readers of this range. If it is still pending, step() would flush it and
+        # then run it again for the edit, which a fused Ready must not do twice; if it was flushed, a
+        # fused Ready may have committed it from the gradient about to be replaced.
         sub_group_id, offset, numel = self.grad_position[param_id]
-        self._reflow_rollback_committed(sub_group_id, offset, numel)
+        clipped_range = self._bucketwise_clip_range_to_valid_partition(sub_group_id, offset, numel)
+        pending_ranges = self._bucketwise_pending_ranges_by_group[sub_group_id]
+        if clipped_range in pending_ranges:
+            pending_ranges.remove(clipped_range)
+            self._bucketwise_pending_elems_by_group[sub_group_id] -= clipped_range[1]
+            self._bucketwise_pending_range_events_by_group.get(sub_group_id, {}).pop(clipped_range[0], None)
+        elif clipped_range is not None:
+            self._reflow_rollback_committed(sub_group_id, *clipped_range)
         gradient[:rounded.numel()].copy_(rounded)
         if rounded.numel() < gradient.numel():
             gradient[rounded.numel():].zero_()
