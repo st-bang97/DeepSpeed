@@ -102,6 +102,41 @@ inline void reflow_simd_store(T* dst, AVX_Data* src)
     simd_store<span>(dst, src);
 }
 
+#if defined(__AVX512__)
+#define REFLOW_STREAM_F32(dst, value) _mm512_stream_ps(dst, value)
+#else
+#define REFLOW_STREAM_F32(dst, value) _mm256_stream_ps(dst, value)
+#endif
+
+// Whether the FP32 master and moments of a commit can take streaming stores: the eight-vector loop
+// and vector-aligned views. Streaming keeps the state, which nothing reads again this step, out of
+// the caches the main thread is using.
+template <int span>
+inline bool reflow_stream_state_ok(const void* a, const void* b, const void* c)
+{
+    constexpr uintptr_t align = sizeof(float) * SIMD_WIDTH;
+    return span == 8 && ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
+                          reinterpret_cast<uintptr_t>(c)) %
+                         align) == 0;
+}
+
+template <int span>
+inline void reflow_simd_store_state(float* dst, AVX_Data* src, bool stream)
+{
+    if (stream) {
+#pragma unroll
+        for (size_t i = 0; i < span; ++i) { REFLOW_STREAM_F32(dst + SIMD_WIDTH * i, src[i].data); }
+    } else {
+        simd_store<span>(dst, src);
+    }
+}
+
+template <int span, typename T>
+inline void reflow_simd_store_state(T* dst, AVX_Data* src, bool)
+{
+    simd_store<span>(dst, src);
+}
+
 template <int span, typename T>
 inline void reflow_simd_load(AVX_Data* dst, T* src)
 {

@@ -42,8 +42,11 @@ class ReflowConfig(DeepSpeedConfigModel):
     h2d_chunk_size_mib: int = Field(16, ge=1)
     """Maximum MiB per host-to-device transfer of Ready parameters."""
 
-    state_update_cores: Optional[int] = Field(None, ge=1)
-    """Limit worker CPUs used by the background state commit during forward; ``None`` uses all worker CPUs."""
+    state_update_cores: Optional[Union[int, Literal["adaptive"]]] = None
+    """Limit worker CPUs used by the background state commit during forward; ``None`` uses all worker CPUs.
+    ``"adaptive"`` starts with all of them and halves the count whenever the main thread spent more than
+    15% of the forward waiting for a CPU (a sign that the commit's threads crowd it out), growing back
+    after ten quiet steps."""
 
     state_update_backward_cores: Optional[int] = Field(None, ge=1)
     """Limit the state commit's backward CPU mask; ``None`` uses all worker CPUs."""
@@ -64,6 +67,9 @@ class ReflowConfig(DeepSpeedConfigModel):
 
     @model_validator(mode="after")
     def _check_persist_ratio(self):
+        cores = self.state_update_cores
+        if cores is not None and cores != "adaptive" and cores < 1:
+            raise ValueError(f"state_update_cores must be at least 1 or 'adaptive', got {cores}")
         for name in ("persist_ratio", "persist_ratio_clipped"):
             ratio = getattr(self, name)
             if ratio is not None and ratio not in ("gap", "search") and not 0.0 <= ratio <= 1.0:

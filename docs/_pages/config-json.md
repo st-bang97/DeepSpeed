@@ -799,11 +799,11 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 | ----------- | ------- |
 | Maximum size in MiB (1,048,576 bytes) of a Ready parameter copy from CPU to the accelerator. Each completed chunk can transfer while the CPU computes the next one. Checkpointed ranges wait until they are safe to publish. | `16` |
 
-***state_update_cores***: [integer or null]
+***state_update_cores***: [integer, "adaptive" or null]
 
 | Description | Default |
 | ----------- | ------- |
-| Limit worker CPU IDs available to the background optimizer-state commit during forward. When unset, all worker CPUs are available. | `null` |
+| Limit worker CPU IDs available to the background optimizer-state commit during forward. When unset, all worker CPUs are available. `"adaptive"` halves the count whenever the main thread spent more than 15% of the forward waiting for a CPU, and doubles it back after ten quiet steps. | `null` |
 
 ***state_update_backward_cores***: [integer or null]
 

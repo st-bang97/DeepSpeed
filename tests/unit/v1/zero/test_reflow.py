@@ -54,6 +54,10 @@ def minimal_reflow_config(reflow=None, **zero_overrides):
 def test_reflow_block_configures_the_optimizer():
     config = DeepSpeedConfig(minimal_reflow_config({"state_update_cores": 4}))
     assert config.zero_config.reflow.state_update_cores == 4
+    adaptive = DeepSpeedConfig(minimal_reflow_config({"state_update_cores": "adaptive"}))
+    assert adaptive.zero_config.reflow.state_update_cores == "adaptive"
+    with pytest.raises(ValueError, match="state_update_cores"):
+        DeepSpeedConfig(minimal_reflow_config({"state_update_cores": 0}))
     assert config.zero_config.reflow.bucketwise_cores_per_worker is None
     assert config.zero_config.reflow.h2d_chunk_size_mib == 16
     assert config.zero_config.reflow.bucketwise_worker_affinity == "thread"
@@ -3218,6 +3222,23 @@ def test_persist_ratio_clipped_search_moves_only_on_clipped_steps_while_the_back
     assert backward["current"] == 1.0  # the backward share was not moved by the clipped measurements
 
 
+def test_adaptive_commit_cores_follow_the_main_threads_wait():
+    """Half the forward-phase cores when the main thread waits for a CPU, grow back after quiet windows."""
+    fake = SimpleNamespace(_reflow_adaptive_cores={
+        "workers": list(range(2, 20)),
+        "count": 18,
+        "quiet": 0
+    },
+                           _state_update_cpu_affinity_mask=set(range(2, 20)))
+    adapt = ReflowOptimizer_Stage3._reflow_adapt_persist_cores_to
+    assert adapt(fake, 0.30) == 9 and fake._state_update_cpu_affinity_mask == set(range(11, 20))
+    assert adapt(fake, 0.20) == 4 and adapt(fake, 0.50) == 2 and adapt(fake, 0.90) == 2
+    for _ in range(9):
+        assert adapt(fake, 0.01) == 2
+    assert adapt(fake, 0.01) == 4  # the tenth quiet window doubles the cores back
+    assert adapt(fake, 0.10) == 4 and fake._reflow_adaptive_cores["quiet"] == 0  # neither shrink nor quiet
+
+
 def get_fused_commit_config(reflow,
                             persist_ratio,
                             precision="bf16",
@@ -3333,6 +3354,30 @@ class TestReflowFusedCommitClippedSearch(DistributedTest):
         for key, (rtol, atol) in tolerances.items():
             for want, got in zip(expected[key], actual[key]):
                 torch.testing.assert_close(got, want, rtol=rtol, atol=atol)
+
+
+@needs_gpu_accelerator
+class TestReflowAdaptiveCommitCores(DistributedTest):
+    world_size = 1
+
+    def test_adaptive_cores_only_move_threads(self):
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=4)
+        expected = train_and_collect(copy.deepcopy(model), get_variant_config(False, "adam"), batches)
+        config = get_variant_config(True, "adam")
+        config["zero_optimization"]["reflow"] = {"state_update_cores": "adaptive"}
+        captured = {}
+        actual = train_and_collect(copy.deepcopy(model),
+                                   config,
+                                   batches,
+                                   on_initialize=lambda engine: captured.setdefault("optimizer", engine.optimizer))
+        state = captured["optimizer"]._reflow_adaptive_cores
+        assert state is not None and 2 <= state["count"] <= len(state["workers"])
+        for key in ("losses", "fp32_params"):
+            for want, got in zip(expected[key], actual[key]):
+                assert torch.equal(want, got)
 
 
 @needs_gpu_accelerator

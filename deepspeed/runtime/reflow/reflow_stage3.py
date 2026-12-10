@@ -108,6 +108,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_commit_started_at = None
         self._reflow_window_first_task_at = None
         self._reflow_plan_logged = False
+        self._reflow_adaptive_cores = None
+        self._reflow_main_tid = threading.get_native_id()
+        self._reflow_main_sched_at_commit = None
+        self._reflow_main_sched_at_first_task = None
         # Prototype, not fully implemented; the double grad buffer is the default. With offload_param='cpu' one
         # grad slot only duplicates fp16_partitioned_groups_flat, so this writes the FP16 params there and saves
         # ~2 bytes/param. Read before super().__init__, whose initialize_optimizer_states sizes the buffers.
@@ -207,11 +211,17 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
         self._worker_cpu_affinity_mask = set(worker_cores)
         state_update_core_count = self.state_update_cores
-        if state_update_core_count is None:
+        if state_update_core_count is None or state_update_core_count == "adaptive":
             state_update_cores = worker_cores
         else:
             state_update_cores = worker_cores[-state_update_core_count:]
         self._state_update_cpu_affinity_mask = set(state_update_cores) if state_update_cores else None
+        # "adaptive": shrink the commit's forward-phase cores while the main thread waits for a CPU.
+        self._reflow_adaptive_cores = ({
+            "workers": list(worker_cores),
+            "count": len(worker_cores),
+            "quiet": 0
+        } if state_update_core_count == "adaptive" else None)
         backward_count = self._reflow_config.state_update_backward_cores
         backward_cores = worker_cores[-backward_count:] if backward_count is not None else worker_cores
         self._state_backward_cpu_affinity_mask = set(backward_cores)
@@ -300,6 +310,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if self._reflow_window_first_task_at is None:
                 # The first pool task after a commit marks when Persist has to be out of the way.
                 self._reflow_window_first_task_at = time.perf_counter()
+                self._reflow_main_sched_at_first_task = self._reflow_main_schedstat()
             commit = self._last_state_update_future
             if commit is not None and commit.done():
                 commit = None
@@ -1298,6 +1309,53 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             search["current"] = candidates[search["probe"][0]]
         search["steps_on_current"] = 0
 
+    def _reflow_main_schedstat(self):
+        """(wall seconds, main thread run-queue wait seconds) now; the wait is None where /proc has no schedstat."""
+        try:
+            _, wait, _ = open(f"/proc/self/task/{self._reflow_main_tid}/schedstat").read().split()
+            return time.perf_counter(), int(wait) / 1e9
+        except (OSError, ValueError):
+            return time.perf_counter(), None
+
+    def _reflow_adapt_persist_cores(self):
+        """Keep the commit's forward-phase threads from crowding the main thread off its cores.
+
+        Between the end of step() and the first pool task of the next window the main thread drives the
+        forward; if it spent more than 15% of that time runnable but not running, the commit's threads (or
+        what they displace) are competing for its cores, so the commit's forward mask loses half its cores.
+        Ten quiet windows in a row give one doubling back.
+        """
+        state = self._reflow_adaptive_cores
+        if state is None:
+            return
+        start, end = self._reflow_main_sched_at_commit, self._reflow_main_sched_at_first_task
+        self._reflow_main_sched_at_commit = None
+        if end is None:
+            end = self._reflow_main_schedstat()
+        if start is None or start[1] is None or end[1] is None or end[0] <= start[0]:
+            return
+        self._reflow_adapt_persist_cores_to((end[1] - start[1]) / (end[0] - start[0]))
+
+    def _reflow_adapt_persist_cores_to(self, wait_fraction, shrink_above=0.15, grow_below=0.05, quiet_steps=10):
+        state = self._reflow_adaptive_cores
+        workers = state["workers"]
+        count = state["count"]
+        if wait_fraction > shrink_above and count > 2:
+            count, state["quiet"] = max(2, count // 2), 0
+        elif wait_fraction < grow_below:
+            state["quiet"] += 1
+            if state["quiet"] >= quiet_steps and count < len(workers):
+                count, state["quiet"] = min(len(workers), count * 2), 0
+        else:
+            state["quiet"] = 0
+        if count != state["count"]:
+            state["count"] = count
+            self._state_update_cpu_affinity_mask = set(workers[-count:])
+            if not dist.is_initialized() or dist.get_rank() == 0:
+                logger.info(f"Reflow state commit: main thread waited {100 * wait_fraction:.0f}% of the forward; "
+                            f"its forward-phase cores are now {count} of {len(workers)}")
+        return count
+
     def _reflow_update_persist_gap(self):
         # Runs once the previous commit is joined. The gap is the time it had before the pool was needed
         # again; it is consumed here so a step without a commit does not reuse it.
@@ -2154,6 +2212,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._wait_for_pending_state_updates()
         self._reflow_update_persist_gap()
         self._reflow_search_observe()
+        self._reflow_adapt_persist_cores()
         self._pre_step()
         self._partition_all_parameters()
         # The backward epilogue orders the reductions. Missing gradients and NVMe subgroups
@@ -2230,6 +2289,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._submit_state_updates(resident_groups, combined_scale)
         # The next window's first pool task closes the gap this commit can use.
         self._reflow_window_first_task_at = None
+        self._reflow_main_sched_at_first_task = None
+        self._reflow_main_sched_at_commit = self._reflow_main_schedstat()
         if self._reflow_fused_enabled:
             self._reflow_plan_fused_window()
         if self._bucketwise_inflight_h2d_events:
