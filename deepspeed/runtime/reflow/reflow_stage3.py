@@ -32,10 +32,11 @@ from deepspeed.utils.nvtx import instrument_w_nvtx
 _REFLOW_FLAT_GRAD_MSG = "Reflow uses its own gradient buffers; {api} is not supported under reflow."
 _DEFAULT_BUCKETWISE_SHARD_ELEMS = 50000000
 # A power of two, so every full slice is a whole number of SIMD blocks and the kernel's scalar tail is the same
-# elements as in an unsliced call; the sliced commit stays bit-exact. Each slice is one OpenMP region whose start-up
-# costs about 5 ms on a 20-core host: 32M-element slices reached 52 GB/s where one 400M call reached 82 GB/s, so a
-# slice covers a whole 400M sub-group (the affinity mask still switches between slices, within ~130 ms).
-_STATE_COMMIT_SLICE_ELEMS = 1 << 29
+# elements as in an unsliced call; the sliced commit stays bit-exact. A slice is where the commit's CPU mask can
+# change (forward to backward), about every 10 ms at this size. On cores the process does not share, slices from 8M
+# to 400M elements all reach the same throughput (80 GB/s on 8 cores); only when the team's cores are also busy with
+# other processes does each slice's OpenMP region start late.
+_STATE_COMMIT_SLICE_ELEMS = 1 << 25
 
 
 class _StagedReady(NamedTuple):
