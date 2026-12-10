@@ -3170,7 +3170,10 @@ def test_rescale_pass_starts_every_shard_from_the_committed_scale(native_adam):
 
 def test_persist_ratio_search_keeps_the_fastest_share():
     """The search credits an interval to a share after two steps on it, keeps the fastest, then re-probes neighbours."""
-    fake = SimpleNamespace(_reflow_search=ReflowOptimizer_Stage3._reflow_new_search(exploit_steps=6))
+    fake = SimpleNamespace(_reflow_search=ReflowOptimizer_Stage3._reflow_new_search(exploit_steps=6),
+                           _reflow_search_clipped=None,
+                           _reflow_last_step_clipped=False,
+                           _reflow_search_step=ReflowOptimizer_Stage3._reflow_search_step)
     observe = ReflowOptimizer_Stage3._reflow_search_observe
     search = fake._reflow_search
     seconds = {1.0: 3.8, 0.5: 3.0, 0.25: 2.9, 0.0: 2.8}
@@ -3187,6 +3190,32 @@ def test_persist_ratio_search_keeps_the_fastest_share():
     for _ in range(4):
         observe(fake, now=0.0, iteration_time=seconds[search["current"]] + (0.5 if search["current"] == 0.0 else 0.0))
     assert search["current"] == 0.25 and search["exploit_left"] == 6
+
+
+def test_persist_ratio_clipped_search_moves_only_on_clipped_steps_while_the_backward_share_is_kept():
+    new_search = ReflowOptimizer_Stage3._reflow_new_search
+    fake = SimpleNamespace(_reflow_search=new_search(exploit_steps=100),
+                           _reflow_search_clipped=new_search(exploit_steps=100),
+                           _reflow_last_step_clipped=False,
+                           _reflow_search_step=ReflowOptimizer_Stage3._reflow_search_step)
+    observe = ReflowOptimizer_Stage3._reflow_search_observe
+    backward, clipped = fake._reflow_search, fake._reflow_search_clipped
+    # Every step clips, but the clipped share waits while the backward share is still being probed.
+    for _ in range(8):
+        fake._reflow_last_step_clipped = True
+        observe(fake, now=0.0, iteration_time=3.0)
+    assert not backward["probe"] and clipped["probe"] == [0, 1, 2, 3] and clipped["steps_on_current"] == 0
+    # Unclipped steps do not count for the clipped share; clipped ones do, two per candidate.
+    for _ in range(3):
+        fake._reflow_last_step_clipped = False
+        observe(fake, now=0.0, iteration_time=3.0)
+    assert clipped["steps_on_current"] == 0
+    seconds = {1.0: 1.2, 0.5: 1.0, 0.25: 0.9, 0.0: 0.8}
+    for _ in range(8):
+        fake._reflow_last_step_clipped = True
+        observe(fake, now=0.0, iteration_time=seconds[clipped["current"]])
+    assert not clipped["probe"] and clipped["current"] == 0.0 and clipped["exploit_left"] == 100
+    assert backward["current"] == 1.0  # the backward share was not moved by the clipped measurements
 
 
 def get_fused_commit_config(reflow,
@@ -3271,6 +3300,39 @@ class TestReflowFusedCommitSearch(DistributedTest):
         for key in ("losses", "fp32_params", *FUSED_STATE_KEYS):
             for want, got in zip(expected[key], actual[key]):
                 assert torch.equal(want, got)
+
+
+@needs_gpu_accelerator
+class TestReflowFusedCommitClippedSearch(DistributedTest):
+    world_size = 1
+
+    def test_clipped_share_is_searched_on_clipped_steps(self):
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=20)
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, "search", gradient_clipping=0.1),
+                                     batches,
+                                     state_keys=FUSED_STATE_KEYS)
+        captured = {}
+        actual = train_and_collect(copy.deepcopy(model),
+                                   get_fused_commit_config(True, "search", gradient_clipping=0.1),
+                                   batches,
+                                   on_initialize=lambda engine: captured.setdefault("optimizer", engine.optimizer),
+                                   state_keys=FUSED_STATE_KEYS)
+        optimizer = captured["optimizer"]
+        backward, clipped = optimizer._reflow_search, optimizer._reflow_search_clipped
+        # Every step clips at this threshold: 1 + 8 steps probe the backward share, 8 more the clipped share.
+        assert not backward["probe"] and len(backward["times"]) == 4
+        assert not clipped["probe"] and len(clipped["times"]) == 4 and clipped["exploit_left"] > 0
+        assert expected["skipped_steps"] == actual["skipped_steps"] == 0
+        for step, (want, got) in enumerate(zip(expected["losses"], actual["losses"])):
+            torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5, msg=f"loss differs at step {step}")
+        tolerances = {"fp32_params": (1e-4, 1e-5), "exp_avg": (1e-4, 1e-5), "exp_avg_sq": (1e-3, 1e-9)}
+        for key, (rtol, atol) in tolerances.items():
+            for want, got in zip(expected[key], actual[key]):
+                torch.testing.assert_close(got, want, rtol=rtol, atol=atol)
 
 
 @needs_gpu_accelerator

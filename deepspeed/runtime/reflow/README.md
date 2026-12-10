@@ -98,7 +98,9 @@ throughput and the time between a commit's start and the next step's first optim
 persists only as many elements as fit in that gap; the first two steps persist everything.
 `"search"` measures instead of estimating: it runs the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
 keeps the fastest iteration time for 100 steps and then re-measures that share's neighbours, so a
-machine where Persist slows the launch-bound main thread settles on a smaller share by itself.
+machine where Persist slows the launch-bound main thread settles on a smaller share by itself. When
+`persist_ratio_clipped` is also `"search"` (or unset), the clipped share is searched separately on
+clipped steps only, while the backward share is being kept, so the two never move at once.
 `persist_ratio_clipped` gives the final pass of a clipped or rescaled step its own share: that pass
 reruns every range inside `step()` with no backward left to overlap, so the uncommitted elements above
 its boundary commit there instead of waiting for Persist.

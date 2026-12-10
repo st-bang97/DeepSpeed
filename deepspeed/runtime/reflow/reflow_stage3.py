@@ -75,7 +75,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_persist_ratios = ratios
         self._reflow_fused_enabled = any(ratio != 1.0 for ratio in ratios)
         # "search": measure the iteration time of a few shares and keep the fastest (see _reflow_search_observe).
-        self._reflow_search = self._reflow_new_search() if "search" in ratios else None
+        self._reflow_search = self._reflow_new_search() if ratios[0] == "search" else None
+        # The clipped share is searched on its own, on clipped steps only, while the backward share is kept.
+        self._reflow_search_clipped = self._reflow_new_search() if ratios[1] == "search" else None
+        self._reflow_last_step_clipped = False
         self._reflow_config = reflow_config
         # These attributes must exist before super().__init__ runs: the parent constructor
         # calls initialize_optimizer_states, which sizes the Reflow gradient slots.
@@ -1169,18 +1172,19 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         """
         counts = self._reflow_fusable_elements()
         backward, clipped = self._reflow_persist_ratios
-        self._reflow_fused_from, fused = self._reflow_plan_boundaries(counts, backward)
-        self._reflow_fused_from_clipped, fused_clipped = self._reflow_plan_boundaries(counts, clipped)
+        self._reflow_fused_from, fused = self._reflow_plan_boundaries(counts, backward, self._reflow_search)
+        self._reflow_fused_from_clipped, fused_clipped = self._reflow_plan_boundaries(
+            counts, clipped, self._reflow_search_clipped)
         if (fused or fused_clipped) and not self._reflow_plan_logged and dist.get_rank() == 0:
             self._reflow_plan_logged = True
             logger.info(f"Reflow commits {fused} of {sum(counts)} optimizer elements during backward and "
                         f"{fused_clipped} in the final pass of a clipped step; Persist covers the rest "
                         f"(persist_ratio={backward}, persist_ratio_clipped={clipped}).")
 
-    def _reflow_plan_boundaries(self, counts, ratio):
+    def _reflow_plan_boundaries(self, counts, ratio, search=None):
         total = sum(counts)
         if ratio == "search":
-            ratio = self._reflow_search["current"]
+            ratio = (search or self._reflow_search)["current"]
         if ratio != "gap":
             budget = int(total * ratio)
         elif self._reflow_persist_gap is None or self._reflow_persist_rate is None:
@@ -1223,36 +1227,56 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         }
 
     def _reflow_search_observe(self, now=None, iteration_time=None):
-        """Attribute the last iteration to the share that produced it and move the search on.
+        """Credit the last iteration to the shares that produced it and move the searches on.
 
         The share chosen at the end of step N decides the Ready of window N+1, while the Persist of window N
-        runs into its forward, so an interval is credited to a share only when both windows used it
-        (the second step on a share). The probe measures every candidate once per round; the fastest is
-        kept for ``exploit_steps`` steps, after which its neighbours are measured again. Ranks agree on
-        the time by taking the maximum, so they keep the same share.
+        runs into its forward, so an interval is credited to a share only on the second step on it. The
+        backward share is searched on every iteration. The clipped share is searched only on iterations whose
+        step clipped or rescaled, and only while the backward share is being kept, so the two never move at
+        once. Ranks agree on the time by taking the maximum, so they keep the same shares.
         """
-        search = self._reflow_search
-        if search is None:
+        search, clipped = self._reflow_search, self._reflow_search_clipped
+        if search is None and clipped is None:
             return
+        state = search or clipped
         now = time.perf_counter() if now is None else now
-        last, search["last_step_at"] = search["last_step_at"], now
+        last, state["last_step_at"] = state["last_step_at"], now
         if iteration_time is None:
             if last is None:
                 return
             iteration_time = now - last
+        step_clipped, self._reflow_last_step_clipped = self._reflow_last_step_clipped, False
+        shared = None
+
+        def agreed():
+            nonlocal shared
+            if shared is None:
+                shared = iteration_time
+                if dist.is_initialized() and dist.get_world_size() > 1:
+                    value = torch.tensor([iteration_time],
+                                         dtype=torch.float64,
+                                         device=get_accelerator().current_device_name())
+                    dist.all_reduce(value, op=dist.ReduceOp.MAX)
+                    shared = value.item()
+            return shared
+
+        backward_probing = search is not None and bool(search["probe"])
+        if search is not None:
+            self._reflow_search_step(search, agreed, "persist_ratio")
+        if clipped is not None and step_clipped and not backward_probing:
+            self._reflow_search_step(clipped, agreed, "persist_ratio_clipped")
+
+    @staticmethod
+    def _reflow_search_step(search, iteration_time, name):
+        """One observation for one search: probe every candidate, keep the fastest, re-probe its neighbours."""
         search["steps_on_current"] += 1
         if search["steps_on_current"] < search["probe_steps"]:
             return
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            shared = torch.tensor([iteration_time],
-                                  dtype=torch.float64,
-                                  device=get_accelerator().current_device_name())
-            dist.all_reduce(shared, op=dist.ReduceOp.MAX)
-            iteration_time = shared.item()
+        measured = iteration_time() if callable(iteration_time) else iteration_time
         candidates = search["candidates"]
         index = candidates.index(search["current"])
         if search["probe"]:
-            search["times"][index] = iteration_time
+            search["times"][index] = measured
             search["probe"].remove(index)
             if search["probe"]:
                 search["current"] = candidates[search["probe"][0]]
@@ -1261,9 +1285,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 search["current"] = candidates[best]
                 search["exploit_left"] = search["exploit_steps"]
                 if not dist.is_initialized() or dist.get_rank() == 0:
-                    logger.info("Reflow persist_ratio search: " +
-                                ", ".join(f"{candidates[i]}: {t * 1000:.0f} ms"
-                                          for i, t in sorted(search["times"].items())) +
+                    logger.info(f"Reflow {name} search: " + ", ".join(f"{candidates[i]}: {t * 1000:.0f} ms"
+                                                                      for i, t in sorted(search["times"].items())) +
                                 f" -> keeping {candidates[best]} for {search['exploit_steps']} steps")
             search["steps_on_current"] = 0
             return
@@ -2166,6 +2189,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         global_grad_norm = scaled_global_grad_norm / self.loss_scale
         combined_scale = float(self._combined_grad_scale(scaled_global_grad_norm))
 
+        self._reflow_last_step_clipped = combined_scale != preview_scale
         if combined_scale != preview_scale:
             # Clipping and dynamic scale growth both invalidate old-scale previews. Join
             # started work before the final pass fences H2D and reuses its pinned output.

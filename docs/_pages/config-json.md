@@ -821,7 +821,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| The share Persist keeps on a step whose final gradient scale differs from the preview (gradient clipping or a loss-scale change). That step reruns every range inside `step()`, with no backward left to overlap, so a smaller share commits more state in that pass. `null` uses `persist_ratio`. | `null` |
+| The share Persist keeps on a step whose final gradient scale differs from the preview (gradient clipping or a loss-scale change). That step reruns every range inside `step()`, with no backward left to overlap, so a smaller share commits more state in that pass. `"search"` searches it separately on clipped steps. `null` uses `persist_ratio`. | `null` |
 
 
 ### Asynchronous I/O
