@@ -179,30 +179,27 @@ void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
             size_t copy_size = TILE;
             if ((t + TILE) > _param_size) copy_size = _param_size - t;
             size_t offset = copy_size + t;
-            ReflowCPUAffinity affinity;
-#pragma omp parallel
-            {
-                affinity.apply();
-#pragma omp for schedule(static) nowait
-                for (size_t k = t; k < offset; k++) {
-                    float grad = static_cast<float>(grads_half[k]) * unscale_factor;
-                    float param = _params_fp32[k];
-                    float momentum = static_cast<float>(_exp_avg[k]);
-                    float tmp = momentum * _betta1;
-                    tmp = grad * betta1_minus1 + tmp;
-                    tmp = -std::copysignf(alpha, tmp);
-                    if (_weight_decay > 0) {
-                        param = param * after_decay + tmp;
-                    } else {
-                        param = param + tmp;
-                    }
-                    momentum = momentum * _betta2;
-                    momentum = grad * betta2_minus1 + momentum;
-
-                    _params_fp32[k] = param;
-                    _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
+            // On SIMD builds the tail is shorter than one SIMD block and this stays serial; without
+            // SIMD it is the whole slice and takes the team, as the params-only pass does.
+            reflow_ready_loop(offset - t, 1, false, false, [&](size_t index) {
+                const size_t k = t + index;
+                float grad = static_cast<float>(grads_half[k]) * unscale_factor;
+                float param = _params_fp32[k];
+                float momentum = static_cast<float>(_exp_avg[k]);
+                float tmp = momentum * _betta1;
+                tmp = grad * betta1_minus1 + tmp;
+                tmp = -std::copysignf(alpha, tmp);
+                if (_weight_decay > 0) {
+                    param = param * after_decay + tmp;
+                } else {
+                    param = param + tmp;
                 }
-            }
+                momentum = momentum * _betta2;
+                momentum = grad * betta2_minus1 + momentum;
+
+                _params_fp32[k] = param;
+                _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
+            });
         }
     }
 }
@@ -265,7 +262,8 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
                                         float combined_scale,
                                         bool skip_increment_step,
                                         ReflowReadyWork* work,
-                                        size_t destination_offset)
+                                        size_t destination_offset,
+                                        std::shared_ptr<ReflowReadyEvent> ready_event)
 {
     TORCH_CHECK(!work || half_params.is_contiguous(), "Deferred Ready requires contiguous output");
     auto params_c = params_fp32.contiguous();
@@ -332,7 +330,8 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
                       reflow_max_omp_threads,
                       half_params_c,
                       {params_c, grads_c, exp_avg_c},
-                      std::move(kernel));
+                      std::move(kernel),
+                      ready_event);
         } else {
             const int previous_threads = omp_get_max_threads();
             omp_set_num_threads(reflow_max_omp_threads);

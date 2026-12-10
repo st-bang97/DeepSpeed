@@ -49,7 +49,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           pybind11::arg("skip_increment_step") = false,
           pybind11::arg("maximize") = false,
           pybind11::arg("ready_work") = nullptr,
-          pybind11::arg("destination_offset") = 0);
+          pybind11::arg("destination_offset") = 0,
+          pybind11::arg("ready_event") = std::shared_ptr<ReflowReadyEvent>());
     m.def("reflow_adam_update_state_halfgrad",
           &reflow_ds_adam_state_step_halfgrad,
           pybind11::call_guard<pybind11::gil_scoped_release>(),

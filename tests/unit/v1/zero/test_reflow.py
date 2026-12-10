@@ -20,6 +20,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 import deepspeed
+from deepspeed.runtime.zero.utils import get_norm_dtype
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.constants import FP32_FLAT_GROUPS
@@ -418,6 +419,43 @@ class TestReflowGradClipMatchesZeroOffload(DistributedTest):
 
 
 @needs_gpu_accelerator
+class TestReflowBatchedNormAccumulation(DistributedTest):
+    world_size = 1
+
+    def test_matches_base_per_parameter_loop(self):
+        # One launch for every parameter's square must give each subgroup the base loop's sum bit for bit, with
+        # the base's zero placeholders skipped, and leave any other non-tensor entry to the base loop.
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(8721)
+        model = SimpleModel(hidden_dim=16, nlayers=4)
+        config = get_variant_config(True, "adam")
+        config["zero_optimization"]["sub_group_size"] = 1
+        engine, opt, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        try:
+            optimizer = opt
+            norm_dtype = get_norm_dtype()
+            placeholder = None
+            for params in optimizer.fp16_groups:
+                for param in params:
+                    norm = torch.rand((), dtype=norm_dtype, device=engine.device) * 3.0
+                    optimizer.norm_for_param_grads[optimizer.get_param_id(param)] = norm
+                    placeholder = placeholder or optimizer.get_param_id(param)
+            optimizer.norm_for_param_grads[placeholder] = 0.0
+            counts = [False] * len(optimizer.fp16_groups)
+            batched = optimizer._local_grad_norms_squared(counts)
+            expected = [optimizer._local_grad_norm_squared(params, False) for params in optimizer.fp16_groups]
+            assert len(batched) == len(expected) > 1
+            for actual, reference in zip(batched, expected):
+                reference = torch.tensor(float(reference), dtype=torch.float64)
+                assert torch.equal(torch.tensor(actual, dtype=torch.float64), reference)
+
+            optimizer.norm_for_param_grads[placeholder] = 0.5
+            assert optimizer._local_grad_norms_squared(counts) is None
+        finally:
+            engine.destroy()
+
+
+@needs_gpu_accelerator
 class TestReflowGradNormWithPerParamPartitionGroups(DistributedTest):
     world_size = [1, 2]
 
@@ -782,6 +820,102 @@ class TestReflowSharedOptimizerWorker(DistributedTest):
             assert (destinations[2].cpu() == -77).all()
         finally:
             engine.destroy()
+
+    @pytest.mark.parametrize("optimizer_kind,dtype", [("adam", torch.bfloat16), ("lion", torch.float16)])
+    def test_engine_gates_each_range_on_its_own_copy_event(self, optimizer_kind, dtype):
+        # The persistent writer team runs jobs in submission order, waits for a range's own gradient
+        # copy through its native event, skips a cancelled job and publishes every other one exactly.
+        skip_if_reflow_training_unsupported(optimizer_kind)
+        accelerator = get_accelerator()
+        if accelerator.device_name() != "cuda":
+            pytest.skip("requires CUDA Ready transfers")
+        torch.manual_seed(8720)
+        model = SimpleModel(hidden_dim=16)
+        config = get_variant_config(True, optimizer_kind)
+        engine, opt, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        try:
+            cpu_opt = opt.optimizer
+            native = cpu_opt.ds_opt_adam if optimizer_kind == "adam" else cpu_opt.ds_opt_lion
+            update = getattr(native, f"reflow_{optimizer_kind}_update_params_halfgrad")
+            h2d_stream, copy_stream = accelerator.Stream(), accelerator.Stream()
+            size, chunk = 262151, 65536
+            master = torch.randn(size)
+            grad, momentum = torch.randn(size, dtype=dtype), torch.randn(size)
+            variance = torch.rand(size)
+            jobs, destinations, expected = [], [], []
+            # The second job's range waits for a copy that lands only after a long device sleep.
+            with accelerator.stream(copy_stream):
+                torch.cuda._sleep(2_000_000_000)  #ignore-cuda
+                late = native.ReadyEvent(copy_stream)
+                late.record(copy_stream)
+            assert not late.query(), "the device sleep finished before the jobs were built"
+            for step, start in enumerate((0, 5, 16), 1):
+                dst = torch.full((size + 32, ), -77, device=engine.device, dtype=dtype)
+                source = torch.empty(size + 32, dtype=dtype, pin_memory=True)[start:start + size]
+                reference = torch.empty_like(source, pin_memory=False)
+                job = native.ReadyWork(dst, h2d_stream, chunk)
+                args = [cpu_opt.opt_id, step, 0.1 / step, 0.8, 0.99]
+                if optimizer_kind == "adam":
+                    args.extend((1e-8, 0.01, True, master, grad, momentum, variance))
+                else:
+                    args.extend((0.01, master, grad, momentum))
+                flags = [0.5 * step, False]
+                if optimizer_kind == "adam":
+                    flags.append(step == 2)
+                update(*args, reference, *flags)
+                update(*args, source, *flags, job, start, late if step == 2 else None)
+                want = torch.full((size + 32, ), -77, dtype=dtype)
+                want[start:start + size].copy_(reference)
+                jobs.append(job)
+                destinations.append(dst)
+                expected.append(want)
+            jobs[2].cancel()
+            # The destinations are filled on the compute stream; the writers copy on the H2D stream.
+            h2d_stream.wait_stream(accelerator.current_stream())
+            team = native.ReadyEngine(4)
+            try:
+                for job in jobs:
+                    team.submit(job)
+                team.wait(jobs[0])
+                team.wait(jobs[1])
+                assert late.query(), "the gated range ran before its copy event completed"
+                team.wait(jobs[2])
+                assert all(job.done() for job in jobs), [job.done() for job in jobs]
+            finally:
+                team.shutdown()
+            h2d_stream.synchronize()
+            for index, (dst, want) in enumerate(zip(destinations[:2], expected[:2])):
+                got = dst.cpu()
+                mismatch = (got != want).nonzero().flatten()[:8]
+                assert torch.equal(got,
+                                   want), (index, mismatch.tolist(), got[mismatch].tolist(), want[mismatch].tolist())
+            assert (destinations[2].cpu() == -77).all(), "the cancelled job wrote its destination"
+            # A shut-down team rejects new work instead of hanging a waiter.
+            with pytest.raises(RuntimeError):
+                team.submit(native.ReadyWork(destinations[0], h2d_stream, chunk))
+        finally:
+            engine.destroy()
+
+    def test_engine_is_created_on_the_pool_thread_and_not_after_destroy(self):
+        # The writer team inherits the pool thread's CPU mask, so it is created there and only there,
+        # and a destroyed optimizer must not quietly grow a new team from a straggling enqueue.
+        skip_if_reflow_training_unsupported("adam")
+        model = SimpleModel(hidden_dim=16)
+        config = get_variant_config(True, "adam")
+        engine, opt, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        cpu_opt = opt.optimizer
+        try:
+            assert cpu_opt._ready_engine_handle is None
+            with pytest.raises(RuntimeError, match="pool thread"):
+                cpu_opt._ready_engine()
+            created = cpu_opt._bucketwise_update_executor.submit(cpu_opt._ready_engine).result()
+            assert created is cpu_opt._ready_engine_handle is not None
+            assert created.threads >= 1
+        finally:
+            engine.destroy()
+        assert cpu_opt._ready_engine_handle is None
+        with pytest.raises(RuntimeError, match="shut down"):
+            cpu_opt._ready_engine()
 
     def test_cancelled_chunk_keeps_prior_h2d_and_range_gaps(self):
         # Cancellation can happen after a prefix has reached the copy stream but before

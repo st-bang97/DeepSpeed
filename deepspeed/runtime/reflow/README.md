@@ -73,7 +73,11 @@ next fwd:   the async-state worker runs concurrently with the forward; the param
 Streams: `copy_grad_stream` (D2H grads), `_bucketwise_h2d_stream` (H2D updated weights, least
 priority so it never preempts compute), and the standard ZeRO-3 `reduce_and_partition_stream` /
 `__allgather_stream`. Ready, gradient accumulation and Persist use the same CPU worker pool.
-A separate enqueue thread merges ranges and submits work. Each bucketwise team uses its
+A separate enqueue thread merges ranges and submits work. Batched Ready ranges run on one persistent
+native writer team (`ReadyEngine`): the enqueue thread builds each job, the pool worker opens the batch
+behind the Persist that owns its slot, and the writers walk every job in submission order without a
+fork or join between jobs. A range starts as soon as its own gradient copy has landed, which the
+writers check through a native event without the GIL. Each bucketwise team uses its
 NUMA-local CPU mask, and a worker restores that mask after running Persist.
 
 ---

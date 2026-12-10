@@ -24,15 +24,6 @@ inline void omp_set_num_threads(int) {}
 #include "reflow_ready.h"
 #include "reflow_simd.h"
 
-/* Enable madvise(MADV_HUGEPAGE) hints in the streaming kernels (Linux only).
- * Transparent huge pages reduce TLB pressure for the large, sequentially
- * streamed param/grad/state buffers.
- */
-#define USE_HUGE_PAGE 1
-#ifdef __linux__
-#include <sys/mman.h>
-#endif
-
 class Reflow_Adam_Optimizer {
 public:
     Reflow_Adam_Optimizer(float alpha = 1e-3,
@@ -90,7 +81,6 @@ public:
                                 ds_state_precision_t* _exp_avg_sq,
                                 ds_store_precision_t* half_params,
                                 float combined_scale);
-
 #endif
     inline void IncrementStep(size_t step, float beta1, float beta2)
     {
@@ -147,7 +137,6 @@ public:
                               size_t _param_size,
                               ds_store_precision_t* half_params,
                               float combined_scale);
-
     // Half/BFloat16 gradient wrapper, state-only update.
     template <typename ds_grad_precision_t, typename ds_state_precision_t>
     void Step_8_State_HalfGrad(float* _params_fp32,
@@ -197,27 +186,6 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
                                               float combined_scale)
 {
     size_t new_rounded_size = ROUND_DOWN(_param_size, SIMD_WIDTH * span);
-
-#if defined(__linux__) && USE_HUGE_PAGE
-    if (!single_ready_writer && new_rounded_size > 0) {
-        size_t page_size = 4096;
-        auto madvise_bytes = [&](size_t elem_size) {
-            return (_param_size * elem_size + page_size - 1) & ~(page_size - 1);
-        };
-        size_t params_bytes = madvise_bytes(sizeof(float));
-        size_t grad_bytes = madvise_bytes(sizeof(ds_grad_precision_t));
-        size_t state_bytes = madvise_bytes(sizeof(ds_state_precision_t));
-        void* params_aligned = (void*)((uintptr_t)_params_fp32 & ~(page_size - 1));
-        madvise(params_aligned, params_bytes, MADV_HUGEPAGE);
-        madvise((void*)((uintptr_t)grads_half & ~(page_size - 1)), grad_bytes, MADV_HUGEPAGE);
-        madvise((void*)((uintptr_t)_exp_avg & ~(page_size - 1)), state_bytes, MADV_HUGEPAGE);
-        madvise((void*)((uintptr_t)_exp_avg_sq & ~(page_size - 1)), state_bytes, MADV_HUGEPAGE);
-        if (store_half_params) {
-            size_t store_bytes = madvise_bytes(sizeof(ds_store_precision_t));
-            madvise((void*)((uintptr_t)half_params & ~(page_size - 1)), store_bytes, MADV_HUGEPAGE);
-        }
-    }
-#endif
 
     // Pick the loop specialized for this step's flags, so no per-element branch remains.
     // A negative scale folds maximizing into the existing gradient multiply, before weight decay.
@@ -399,7 +367,8 @@ int reflow_ds_adam_step_params_halfgrad(int optimizer_id,
                                         bool skip_increment_step = false,
                                         bool maximize = false,
                                         ReflowReadyWork* work = nullptr,
-                                        size_t destination_offset = 0);
+                                        size_t destination_offset = 0,
+                                        std::shared_ptr<ReflowReadyEvent> ready_event = nullptr);
 
 int reflow_ds_adam_state_step_halfgrad(int optimizer_id,
                                        size_t step,

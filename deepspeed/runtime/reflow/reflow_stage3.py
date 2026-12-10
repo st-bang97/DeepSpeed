@@ -24,7 +24,7 @@ from deepspeed.runtime.zero.partitioned_param_coordinator import iter_params
 from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3, INIT_OPTIMIZER_TIMER
 from deepspeed.runtime.zero.utils import get_norm_dtype
 from deepspeed.runtime.utils import (combine_grad_norm_groups, has_inf_or_nan, is_invalid_grad_norm,
-                                     mask_nan_or_inf_with_val_inplace)
+                                     is_model_parallel_parameter, mask_nan_or_inf_with_val_inplace)
 from deepspeed.utils import logger, z3_leaf_module
 from deepspeed.utils.nvtx import instrument_w_nvtx
 
@@ -334,6 +334,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
         self._published_ready_groups = set()
         self._pending_checkpoint_groups = set()
+        # One persistent native writer team runs every batched Ready; built on the pool thread.
+        self._ready_engine_handle = None
+        self._ready_engine_closed = False
+        # Gradient copy events by range offset, in recording order, so a merged range keeps its latest copy.
+        self._bucketwise_enqueue_seq = 0
+        self._bucketwise_pending_range_events_by_group = {}
         # An early join retains completed ranges here until their replacements finish.
         self._staged_ready_ranges = {}
         self._bucketwise_group_target_step = {}
@@ -385,6 +391,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     executor.shutdown(wait=True)
                 except Exception:
                     pass
+        try:
+            self._shutdown_ready_engine()
+        except Exception:
+            pass
         original_forward = getattr(self, "_reflow_original_pre_sub_module_forward", None)
         if original_forward is not None:
             self.parameter_offload.pre_sub_module_forward_function = original_forward
@@ -451,6 +461,49 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 os.sched_setaffinity(0, cpu_affinity_mask)
         except (OSError, AttributeError):
             pass
+
+    def _ready_native(self):
+        optimizer = self.optimizer
+        return getattr(optimizer, "ds_opt_lion", None) or getattr(optimizer, "ds_opt_adam", None)
+
+    def _new_copy_event(self, stream):
+        """Record an event after the copy just issued on ``stream``. Ready writers query native events
+        without the GIL; other accelerators keep their own event type."""
+        native = self._ready_native()
+        if native is not None and self._bucketwise_h2d_stream is not None and get_accelerator().device_name(
+        ) == "cuda":
+            event = native.ReadyEvent(stream)
+        else:
+            event = get_accelerator().Event()
+        event.record(stream)
+        return event
+
+    def _ready_engine(self):
+        """The persistent writer team of the batched Ready path. Created on the optimizer pool thread,
+        whose CPU mask the writers inherit; never recreated once the optimizer has shut it down."""
+        engine = self._ready_engine_handle
+        if engine is None:
+            if self._ready_engine_closed:
+                raise RuntimeError("The Reflow Ready engine was shut down; the optimizer has been destroyed")
+            if not threading.current_thread().name.startswith("reflow_optimizer"):
+                raise RuntimeError("The Reflow Ready engine must be created on the optimizer pool thread")
+            try:
+                threads = len(os.sched_getaffinity(0))
+            except (AttributeError, OSError):
+                threads = os.cpu_count() or 1
+            limit = self._reflow_config.num_threads
+            if limit is not None:
+                threads = min(threads, int(limit))
+            engine = self._ready_native().ReadyEngine(max(1, threads))
+            self._ready_engine_handle = engine
+        return engine
+
+    def _shutdown_ready_engine(self):
+        engine = self._ready_engine_handle
+        self._ready_engine_handle = None
+        self._ready_engine_closed = True
+        if engine is not None:
+            engine.shutdown()
 
     def _drain_update_futures_collecting_h2d_events(self, futures, publish_staged=False):
         # A drain for a reentrant gradient or a local edit can leave overlapping old
@@ -653,7 +706,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if event is not None:
                 bucket = self.ipg_buckets[dtype]
                 if bucket.elements + param.grad.numel() <= self._ipg_bucket_capacity(bucket):
-                    self.reduce_and_partition_stream.wait_event(event)
+                    event.wait(self.reduce_and_partition_stream)
                     del self._ipg_read_events[dtype]
         super()._add_grad_to_ipg_bucket(param)
 
@@ -731,6 +784,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 if clipped_range in pending_ranges:
                     pending_ranges.remove(clipped_range)
                     self._bucketwise_pending_elems_by_group[sub_group_id] -= clipped_range[1]
+                    self._bucketwise_pending_range_events_by_group.get(sub_group_id, {}).pop(clipped_range[0], None)
                 else:
                     self._bucketwise_wait_inflight_updates()
                     for event in self._bucketwise_inflight_h2d_events:
@@ -773,8 +827,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 with get_accelerator().stream(copy_grad_stream):
                     pending_slice.copy_(converted_grad.view(pending_slice.shape), non_blocking=True)
                     if enqueue_ready or reads_ipg:
-                        copy_event = get_accelerator().Event()
-                        copy_event.record(copy_grad_stream)
+                        copy_event = self._new_copy_event(copy_grad_stream)
                         if reads_ipg:
                             self._ipg_read_events[comm_dtype] = copy_event
                 # No gradient accumulation: this micro-step is also the boundary, so use the GPU
@@ -808,8 +861,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                             accum_event.record(copy_grad_stream)
                         dst_slice.copy_(accum_gpu, non_blocking=True)
                         if enqueue_ready or staging_read_needs_event:
-                            copy_event = get_accelerator().Event()
-                            copy_event.record(copy_grad_stream)
+                            copy_event = self._new_copy_event(copy_grad_stream)
                             if staging_read_needs_event:
                                 self._ipg_read_events[comm_dtype] = copy_event
                     if stream_needs_sync:
@@ -830,8 +882,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     dst_slice = pending_buffer.narrow(0, dest_offset, grad_numel)
                     with get_accelerator().stream(copy_grad_stream):
                         src_slice.copy_(converted_grad.view(src_slice.shape), non_blocking=True)
-                    copy_event = get_accelerator().Event()
-                    copy_event.record(copy_grad_stream)
+                    copy_event = self._new_copy_event(copy_grad_stream)
                     if reads_ipg:
                         self._ipg_read_events[comm_dtype] = copy_event
                     if accumulate_submit is not None:
@@ -892,6 +943,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             self._bucketwise_pending_elems_by_group[sub_group_id] = 0
         self._bucketwise_inflight_h2d_events.clear()
         self._bucketwise_last_copy_event_by_group.clear()
+        self._bucketwise_pending_range_events_by_group.clear()
         if self._bucketwise_inflight_futures is not None:
             self._bucketwise_inflight_futures.clear()
         self._bucketwise_cancel_version = 0
@@ -1002,8 +1054,13 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             buffers = [None] * len(self.optimizer.param_groups)
             buffers[group_id] = grad
             numel = param.numel()
+            applied_mask = None
             for start in range(0, numel, _STATE_COMMIT_SLICE_ELEMS):
-                self._pin_current_thread(self._state_commit_cpu_affinity_mask())
+                # The mask only changes when backward starts; skip the scheduler call otherwise.
+                mask = self._state_commit_cpu_affinity_mask()
+                if mask != applied_mask:
+                    self._pin_current_thread(mask)
+                    applied_mask = mask
                 slice_numel = min(_STATE_COMMIT_SLICE_ELEMS, numel - start)
                 self.optimizer.step_state_halfgrad(half_grad_buffers=buffers,
                                                    combined_scale=combined_scale,
@@ -1192,13 +1249,17 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         chunk_elems = (self._reflow_config.h2d_chunk_size_mib << 20) // dst.element_size()
         return any(size >= chunk_elems for _, size in item["ranges"])
 
-    def _bucketwise_chunk_update_worker(self, work_item, defer=False):
-        """Generate low-precision weights for these ranges. Persist owns the master and moment updates."""
+    def _bucketwise_chunk_update_worker(self, work_item, defer=False, build_only=False):
+        """Generate low-precision weights for these ranges. Persist owns the master and moment updates.
+
+        With ``build_only`` the deferred work is only described: the writers wait for each range's own
+        gradient copy, and the batch that runs it is ordered behind the Persist that owns its slot."""
         cancel_version = work_item["cancel_version"]
         direct_cpu_output = False
         try:
             sub_group_id = work_item["sub_group_id"]
             ranges = work_item["ranges"]
+            range_events = work_item.get("range_events") if build_only else None
             grad_buffer_index = work_item["grad_buffer_index"]
             combined_scale = work_item["combined_scale"]
             last_copy_event = work_item["last_copy_event"]
@@ -1207,16 +1268,17 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if cancel_version != self._bucketwise_cancel_version:
                 return None
 
-            # Wait for the GPU->CPU grad copy (only the last event, the stream is sequential).
-            if last_copy_event is not None:
-                last_copy_event.synchronize()
+            if not build_only:
+                # Wait for the GPU->CPU grad copy (only the last event, the stream is sequential).
+                if last_copy_event is not None:
+                    last_copy_event.synchronize()
 
-            if cancel_version != self._bucketwise_cancel_version:
-                return None
+                if cancel_version != self._bucketwise_cancel_version:
+                    return None
 
-            # Boundary ranges are enqueued after their accumulation completes; step() drains the rest before reruns.
-            # Make sure the previous state update for this subgroup finished.
-            self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
+                # Boundary ranges are enqueued after their accumulation completes; step() drains the rest before
+                # reruns. Make sure the previous state update for this subgroup finished.
+                self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
 
             fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
             # grad_buffer_index holds the grads (slot 0 in single-buffer mode).
@@ -1254,13 +1316,13 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 chunk_elems = (self._reflow_config.h2d_chunk_size_mib << 20) // fp16_flat.element_size()
                 work = native.ReadyWork(fp16_flat, self._bucketwise_h2d_stream, chunk_elems)
 
-            def prepare_range(offset, size, output_slice):
+            def prepare_range(offset, size, output_slice, event=None):
                 if cancel_version != self._bucketwise_cancel_version:
                     return False
                 param_slice = master.narrow(0, offset, size)
                 grad_slice = grads.narrow(0, offset, size)
                 momentum_slice = momentum.narrow(0, offset, size)
-                deferred = (work, offset) if defer else ()
+                deferred = (work, offset, event) if defer else ()
                 # Ready kernels use the absolute target_step for every range.
                 if use_lion:
                     native.reflow_lion_update_params_halfgrad(self.optimizer.opt_id, target_step, lr, beta1, beta2,
@@ -1278,8 +1340,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if not defer and fp16_flat is not None and fp16_flat.device.type != "cpu" and not work_item["stage_copy"]:
                 return self._copy_ready_ranges(fp16_flat, output, ranges, prepare=prepare_range)
 
-            for offset, size in ranges:
-                if not prepare_range(offset, size, output.narrow(0, offset, size)):
+            for index, (offset, size) in enumerate(ranges):
+                event = range_events[index] if range_events else None
+                if not prepare_range(offset, size, output.narrow(0, offset, size), event):
                     return None
             if defer:
                 return work
@@ -1361,6 +1424,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     self._pending_checkpoint_groups.add(sub_group_id)
                 if copy_event is not None:
                     self._bucketwise_last_copy_event_by_group[sub_group_id] = copy_event
+                    # Enqueues arrive in recording order on one sequential copy stream.
+                    self._bucketwise_enqueue_seq += 1
+                    self._bucketwise_pending_range_events_by_group.setdefault(
+                        sub_group_id, {})[dest_offset] = (self._bucketwise_enqueue_seq, copy_event)
 
                 self._bucketwise_pending_ranges_by_group[sub_group_id].append((dest_offset, num_elements))
                 self._bucketwise_pending_elems_by_group[sub_group_id] += num_elements
@@ -1384,10 +1451,21 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         merged_ranges = reflow_utils.merge_contiguous_ranges(ranges)
         ranges.clear()
         self._bucketwise_pending_elems_by_group[sub_group_id] = 0
+        range_events = self._bucketwise_pending_range_events_by_group.pop(sub_group_id, None)
         limit = self._bucketwise_get_valid_partition_element_count(sub_group_id)
         submit_ranges = reflow_utils.clip_ranges_to_valid_partition(merged_ranges, limit)
         if not submit_ranges:
             return None
+        # Each merged range waits only for the latest of its own copies, not for the whole flush.
+        submit_events = None
+        if range_events:
+            submit_events = []
+            for offset, size in submit_ranges:
+                latest = None
+                for start, entry in range_events.items():
+                    if offset <= start < offset + size and (latest is None or entry[0] > latest[0]):
+                        latest = entry
+                submit_events.append(None if latest is None else latest[1])
 
         last_copy_event = self._bucketwise_last_copy_event_by_group.pop(sub_group_id, None)
         # A threshold flush already holds the enqueue lock. The step thread takes it here.
@@ -1411,6 +1489,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 "stage_copy": stage_copy,
                 "sub_group_id": sub_group_id,
                 "ranges": submit_ranges,
+                "range_events": submit_events,
                 "grad_buffer_index": grad_buffer_index,
                 "combined_scale": combined_scale,
                 "last_copy_event": last_copy_event,
@@ -1622,23 +1701,27 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 self._grad_norm_counts_every_rank(group, process_group)
                 for group, process_group in zip(self.fp16_groups, partition_groups)
             ]
-        local_sq = [
-            self._local_grad_norm_squared(group, count_every_rank)
-            for group, count_every_rank in zip(self.fp16_groups, counts_every_rank)
-        ]
-
         device = get_accelerator().current_device_name()
-        zero = torch.zeros((), device=device)
-        # Keep subgroup sums in their original precision until the existing FP32 collective boundary.
-        norm_entries = []
-        for value in local_sq:
-            if torch.is_tensor(value):
-                norm_entries.append(value)
-            elif value == 0.0:
-                norm_entries.append(zero)
-            else:
-                norm_entries.append(torch.tensor(value, device=device))
-        total_norms = torch.stack(norm_entries).float()
+        local_sq = self._local_grad_norms_squared(counts_every_rank)
+        if local_sq is not None:
+            # Python floats hold the FP64 sums exactly; the cast to FP32 happens once, as below.
+            total_norms = torch.tensor(local_sq, dtype=torch.float64, device=device).float()
+        else:
+            local_sq = [
+                self._local_grad_norm_squared(group, count_every_rank)
+                for group, count_every_rank in zip(self.fp16_groups, counts_every_rank)
+            ]
+            zero = torch.zeros((), device=device)
+            # Keep subgroup sums in their original precision until the existing FP32 collective boundary.
+            norm_entries = []
+            for value in local_sq:
+                if torch.is_tensor(value):
+                    norm_entries.append(value)
+                elif value == 0.0:
+                    norm_entries.append(zero)
+                else:
+                    norm_entries.append(torch.tensor(value, device=device))
+            total_norms = torch.stack(norm_entries).float()
         # Match complete_grad_norm_calculation_for_cpu_offload: each subgroup sums over its own partition group,
         # then the model-parallel group, then (AutoEP expert subgroups only) the expert-parallel group. Subgroups
         # sharing a group are reduced together, so the usual single-group case stays one all-reduce.
@@ -1653,6 +1736,58 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         total_norms = total_norms.sqrt()
         mask_nan_or_inf_with_val_inplace(total_norms, device=total_norms.device)
         return list(total_norms.cpu().unbind())
+
+    def _norm_group_param_ids(self):
+        """Per subgroup, its parameters' ids and model-parallel flags. Subgroup membership is fixed after construction,
+        so the per-parameter lookups of the norm accumulation are paid once instead of every step."""
+        cached = self.__dict__.get("_norm_group_param_ids_cache")
+        if cached is None or len(cached) != len(self.fp16_groups):
+            cached = [([self.get_param_id(param)
+                        for param in params], [is_model_parallel_parameter(param) for param in params])
+                      for params in self.fp16_groups]
+            self._norm_group_param_ids_cache = cached
+        return cached
+
+    def _local_grad_norms_squared(self, counts_every_rank):
+        """Every subgroup's sum of squared parameter-gradient norms with one device launch for all parameters
+        instead of two per parameter. The base ``_local_grad_norm_squared`` adds ``norm ** 2`` per parameter on
+        the device; the squares are the same products, summed here in the same sequential order and dtype, so
+        every sum is bit-identical to the base loop and the clipping decision does not change. Returns ``None``
+        when an entry needs the base loop (a non-zero Python float or mixed dtypes)."""
+        owners, norms = [], []
+        norm_by_id = self.norm_for_param_grads
+        on_model_parallel_rank0 = self.model_parallel_rank == 0
+        dtype = None
+        for index, ((param_ids, model_parallel),
+                    count_every_rank) in enumerate(zip(self._norm_group_param_ids(), counts_every_rank)):
+            include_all = count_every_rank or on_model_parallel_rank0
+            for param_id, is_model_parallel in zip(param_ids, model_parallel):
+                if not (include_all or is_model_parallel):
+                    continue
+                norm = norm_by_id.get(param_id)
+                if norm is None:
+                    continue
+                if not isinstance(norm, torch.Tensor):
+                    # Adding 0.0 ** 2 leaves the base sum unchanged; any other float changes its dtype path.
+                    if norm == 0.0:
+                        continue
+                    return None
+                if dtype is None:
+                    dtype = norm.dtype
+                elif norm.dtype != dtype:
+                    return None
+                owners.append(index)
+                norms.append(norm if norm.ndim == 0 else norm.reshape(()))
+        totals = [None] * len(self.fp16_groups)
+        if norms:
+            if dtype not in (torch.float64, torch.float32):
+                return None
+            stacked = torch.stack(norms)
+            squares = (stacked * stacked).cpu().numpy()
+            accumulate = squares.dtype.type
+            for owner, square in zip(owners, squares):
+                totals[owner] = square if totals[owner] is None else accumulate(totals[owner] + square)
+        return [0.0 if total is None else float(total) for total in totals]
 
     # ------------------------------------------------------------------ #
     # step
@@ -1797,7 +1932,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 stream.wait_stream(self.reduce_and_partition_stream)
             event = self._ipg_read_events.get(comm_dtype)
             if event is not None:
-                stream.wait_event(event)
+                event.wait(stream)
                 del self._ipg_read_events[comm_dtype]
             break
         else:

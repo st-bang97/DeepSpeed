@@ -253,36 +253,33 @@ void Reflow_Adam_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
             size_t copy_size = TILE;
             if ((t + TILE) > _param_size) copy_size = _param_size - t;
             size_t offset = copy_size + t;
-            ReflowCPUAffinity affinity;
-#pragma omp parallel
-            {
-                affinity.apply();
-#pragma omp for schedule(static) nowait
-                for (size_t k = t; k < offset; k++) {
-                    float grad = static_cast<float>(grads_half[k]) * unscale_factor;
-                    float param = _params_fp32[k];
-                    float momentum = static_cast<float>(_exp_avg[k]);
-                    float variance = static_cast<float>(_exp_avg_sq[k]);
+            // On SIMD builds the tail is shorter than one SIMD block and this stays serial; without
+            // SIMD it is the whole slice and takes the team, as the params-only pass does.
+            reflow_ready_loop(offset - t, 1, false, false, [&](size_t index) {
+                const size_t k = t + index;
+                float grad = static_cast<float>(grads_half[k]) * unscale_factor;
+                float param = _params_fp32[k];
+                float momentum = static_cast<float>(_exp_avg[k]);
+                float variance = static_cast<float>(_exp_avg_sq[k]);
 
-                    if (_weight_decay > 0 && !_adamw_mode) { grad = param * _weight_decay + grad; }
-                    momentum = momentum * _betta1;
-                    momentum = grad * betta1_minus1 + momentum;
+                if (_weight_decay > 0 && !_adamw_mode) { grad = param * _weight_decay + grad; }
+                momentum = momentum * _betta1;
+                momentum = grad * betta1_minus1 + momentum;
 
-                    variance = variance * _betta2;
-                    grad = grad * grad;
-                    variance = grad * betta2_minus1 + variance;
+                variance = variance * _betta2;
+                grad = grad * grad;
+                variance = grad * betta2_minus1 + variance;
 
-                    grad = sqrt(variance);
-                    grad = grad * _bias_correction2 + _eps;
-                    grad = momentum / grad;
-                    if (_weight_decay > 0 && _adamw_mode) { param += w_decay * param; }
-                    param = grad * step_size + param;
+                grad = sqrt(variance);
+                grad = grad * _bias_correction2 + _eps;
+                grad = momentum / grad;
+                if (_weight_decay > 0 && _adamw_mode) { param += w_decay * param; }
+                param = grad * step_size + param;
 
-                    _params_fp32[k] = param;
-                    _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
-                    _exp_avg_sq[k] = static_cast<ds_state_precision_t>(variance);
-                }
-            }
+                _params_fp32[k] = param;
+                _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
+                _exp_avg_sq[k] = static_cast<ds_state_precision_t>(variance);
+            });
         }
     }
 }
@@ -307,7 +304,8 @@ int reflow_ds_adam_step_params_halfgrad(int optimizer_id,
                                         bool skip_increment_step,
                                         bool maximize,
                                         ReflowReadyWork* work,
-                                        size_t destination_offset)
+                                        size_t destination_offset,
+                                        std::shared_ptr<ReflowReadyEvent> ready_event)
 {
     // Encode direction in the scale so SIMD and scalar tails share the same gradient transform.
     if (maximize) { combined_scale = -combined_scale; }
@@ -378,7 +376,8 @@ int reflow_ds_adam_step_params_halfgrad(int optimizer_id,
                       reflow_max_omp_threads,
                       half_params_c,
                       {params_c, grads_c, exp_avg_c, exp_avg_sq_c},
-                      std::move(kernel));
+                      std::move(kernel),
+                      ready_event);
         } else {
             const int previous_threads = omp_get_max_threads();
             omp_set_num_threads(reflow_max_omp_threads);
