@@ -204,6 +204,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |
 | `persist_ratio` | `1.0` | Share of the resident optimizer elements Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. Adam only; Lion keeps every element on Persist with a warning. |
 | `persist_ratio_clipped` | `null` | The share Persist keeps on a step whose final gradient scale differs from the preview (clipping or a loss-scale change). That step reruns every range inside `step()`, so a smaller share commits more state in that pass. `null` uses `persist_ratio`. |
+| `ready_preview` | `"always"` | When Ready runs for a step whose final gradient scale can differ from the preview scale (gradient clipping or a loss-scale change). `"always"` runs it during backward at the preview scale and recomputes every range inside `step()` when the scale changes. `"adaptive"` stops the backward Ready once four consecutive steps ended that way and computes each range once inside `step()` at the final scale; the first step that keeps the preview scale brings it back. |
 
 For example, this reserves one physical main core, uses its SMT siblings for the main thread,
 and keeps optimizer pool threads on fixed CPU masks:
@@ -300,7 +301,10 @@ accumulation, params on GPU, NVMe offload) logs a warning and falls back to the 
 - **Gradient clipping re-runs the update inside `step()`.** The bucketwise workers apply the update
   during backward, before the global grad norm is known. On a clipped step, `step()` waits for
   preview copies to finish before reusing their output buffers. It generates every range with the
-  clipped scale, including pending ranges that have yet to run Ready. With a fixed loss scale,
+  clipped scale, including pending ranges that have yet to run Ready. When clipping triggers on
+  most steps, that backward Ready is discarded work: `ready_preview: "adaptive"` stops it once four
+  consecutive steps were clipped and computes each range once inside `step()` at the final scale;
+  the first step that is not clipped brings it back. With a fixed loss scale,
   checkpointed ranges that first become safe in `step()` can use the final scale on their first
   pass. Their boundary norms are already available from backward.
   With clipping disabled and a fixed loss scale, Ready can compute checkpointed ranges during

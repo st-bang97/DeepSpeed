@@ -742,7 +742,8 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
     "state_update_cores": null,
     "state_update_backward_cores": null,
     "persist_ratio": 1.0,
-    "persist_ratio_clipped": null
+    "persist_ratio_clipped": null,
+    "ready_preview": "always"
   }
 ```
 ***num_threads***: [integer or null]
@@ -822,6 +823,12 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 | Description | Default |
 | ----------- | ------- |
 | The share Persist keeps on a step whose final gradient scale differs from the preview (gradient clipping or a loss-scale change). That step reruns every range inside `step()`, with no backward left to overlap, so a smaller share commits more state in that pass. `"search"` searches it separately on clipped steps. `null` uses `persist_ratio`. | `null` |
+
+***ready_preview***: [string]
+
+| Description | Default |
+| ----------- | ------- |
+| When Ready runs for a step whose final gradient scale can differ from the preview scale (gradient clipping or a loss-scale change). `"always"` runs it during backward at the preview scale, and a step that ends with another scale computes every range again inside `step()`. `"adaptive"` stops running it during backward once four consecutive steps ended that way: their ranges wait for `step()` and are computed once, at the final scale. The first step that keeps the preview scale brings the backward Ready back. | `"always"` |
 
 
 ### Asynchronous I/O

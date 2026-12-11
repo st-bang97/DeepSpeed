@@ -63,7 +63,7 @@ Persist commits the FP32 master weights and the moments after `engine.step()`, a
 
 ## Gradient clipping
 
-The bucketwise workers apply the update before the global gradient norm is known. When a step actually needs clipping, Reflow recomputes that step's update with the clipped scale inside `step()`, so the step pays the full optimizer cost. DeepSpeed's `gradient_clipping` defaults to `1.0`; set it to `0.0` when you do not want clipping. With or without clipping, the loss matches ZeRO-Offload bit for bit in the unit tests.
+The bucketwise workers apply the update before the global gradient norm is known. When a step actually needs clipping, Reflow recomputes that step's update with the clipped scale inside `step()`, so the step pays the full optimizer cost. DeepSpeed's `gradient_clipping` defaults to `1.0`; set it to `0.0` when you do not want clipping. With or without clipping, the loss matches ZeRO-Offload bit for bit in the unit tests. When clipping triggers on most steps, the backward Ready of those steps is discarded work that competes with backward. `zero_optimization.reflow.ready_preview: "adaptive"` stops it once four consecutive steps were clipped and computes each range once inside `step()` at the final scale; the first step that is not clipped brings it back.
 
 ## Performance
 

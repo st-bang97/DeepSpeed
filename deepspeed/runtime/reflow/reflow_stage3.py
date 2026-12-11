@@ -31,6 +31,10 @@ from deepspeed.utils.nvtx import instrument_w_nvtx
 
 _REFLOW_FLAT_GRAD_MSG = "Reflow uses its own gradient buffers; {api} is not supported under reflow."
 _DEFAULT_BUCKETWISE_SHARD_ELEMS = 50000000
+# ready_preview="adaptive": consecutive steps with discarded previews before backward stops running Ready.
+# A discarded preview costs backward about a fifth of what a missing one costs step(), so a short run of
+# clipped steps is not enough reason to stop.
+_READY_PREVIEW_SKIP_AFTER = 4
 # A power of two, so every full slice is a whole number of SIMD blocks and the kernel's scalar tail is the same
 # elements as in an unsliced call; the sliced commit stays bit-exact. A slice is where the commit's CPU mask can
 # change (forward to backward), about every 10 ms at this size. On cores the process does not share, slices from 8M
@@ -418,6 +422,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 "elements, so their gradients reach the CPU optimizer only when backward ends. Set "
                 "reduce_bucket_size several times smaller than the model to let the optimizer overlap backward.")
         self._bucketwise_enqueue_lock = threading.Lock()
+        # Consecutive steps whose Ready previews were discarded, and whether the next backward runs Ready.
+        self._reflow_discarded_preview_steps = 0
+        self._reflow_skip_ready_preview = False
         self._bucketwise_last_copy_event_by_group = {}
         # First real (non-cancel) error raised by a bucketwise worker this iteration; step()
         # all-reduces a flag derived from it and re-raises so the step aborts on every rank.
@@ -1720,6 +1727,19 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             self._bucketwise_drain_enq_executor()
             enqueue_all()
 
+    def _reflow_note_preview_outcome(self, discarded):
+        """Decide whether the next backward runs Ready, from how the previews of the recent steps ended.
+
+        A step whose final scale differs from the preview scale computes every range again in ``step()``, so
+        its backward Ready only competed with backward. With ``ready_preview: "adaptive"``, after
+        ``_READY_PREVIEW_SKIP_AFTER`` such steps in a row the ranges stay pending during backward and
+        ``step()`` computes them once at the final scale, as it does for ranges below the shard threshold.
+        One step that keeps the preview scale brings the backward Ready back.
+        """
+        self._reflow_discarded_preview_steps = self._reflow_discarded_preview_steps + 1 if discarded else 0
+        self._reflow_skip_ready_preview = (self._reflow_config.ready_preview == "adaptive"
+                                           and self._reflow_discarded_preview_steps >= _READY_PREVIEW_SKIP_AFTER)
+
     def _bucketwise_flush_bucket_remainder(self, sub_group_ids):
         """Flush what a reduced bucket left below the shard threshold once that is at least half a shard.
 
@@ -1728,6 +1748,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         starts inside ``step()``. A remainder below half a shard still waits, so small buckets do not turn into
         one Ready batch each.
         """
+        if self._reflow_skip_ready_preview:
+            return
         try:
             with self._bucketwise_enqueue_lock:
                 for sub_group_id in sub_group_ids:
@@ -1949,7 +1971,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 self._bucketwise_pending_elems_by_group[sub_group_id] += num_elements
                 pending_elem_count = self._bucketwise_pending_elems_by_group[sub_group_id]
 
-                if pending_elem_count >= self._bucketwise_element_shard_size:
+                if pending_elem_count >= self._bucketwise_element_shard_size and not self._reflow_skip_ready_preview:
                     self._bucketwise_flush_group(sub_group_id,
                                                  use_pending_buffer=True,
                                                  combined_scale=self.loss_scale,
@@ -2375,6 +2397,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         combined_scale = float(self._combined_grad_scale(scaled_global_grad_norm))
 
         self._reflow_last_step_clipped = combined_scale != preview_scale
+        self._reflow_note_preview_outcome(combined_scale != preview_scale)
         if combined_scale != preview_scale:
             # Clipping and dynamic scale growth both invalidate old-scale previews. Join
             # started work before the final pass fences H2D and reuses its pinned output.

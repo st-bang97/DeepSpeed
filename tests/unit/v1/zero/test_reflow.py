@@ -3293,6 +3293,88 @@ class TestReflowFusedCommitMatchesZeroOffload(DistributedTest):
                 assert torch.equal(want, got)
 
 
+@pytest.mark.parametrize("persist_ratio", [1.0, 0.5], ids=["two-pass", "half-fused"])
+@needs_gpu_accelerator
+class TestReflowAdaptiveReadyPreview(DistributedTest):
+    world_size = 1
+
+    def test_backward_ready_stops_while_clipping_keeps_triggering(self, persist_ratio):
+        """Five clipped steps, then two that are not. Backward runs Ready until four previews in a row were
+        discarded, leaves the ranges to step() from then on, and runs it again after a step that kept its scale."""
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=7)
+        clipped_steps = 5
+
+        def config(reflow, ready_preview="adaptive"):
+            # Parameters above the shard size, so every reduced bucket reaches Ready during backward.
+            config = get_fused_commit_config(reflow, persist_ratio, gradient_clipping=0.1, reduce_bucket_size=256)
+            if reflow:
+                config["zero_optimization"]["reflow"]["ready_preview"] = ready_preview
+            return config
+
+        def stop_clipping_after(engine, ready_batches=None):
+            optimizer, backward, step = engine.optimizer, engine.backward, engine.step
+            steps = []
+
+            def backward_then_count(*args, **kwargs):
+                result = backward(*args, **kwargs)
+                if ready_batches is not None:
+                    optimizer._bucketwise_drain_enq_executor()
+                    ready_batches.append(len(optimizer._bucketwise_inflight_futures))
+                return result
+
+            def step_then_relax(*args, **kwargs):
+                result = step(*args, **kwargs)
+                steps.append(None)
+                if len(steps) == clipped_steps:
+                    optimizer.clip_grad = 1e9
+                return result
+
+            engine.backward, engine.step = backward_then_count, step_then_relax
+
+        expected = train_and_collect(copy.deepcopy(model),
+                                     config(False),
+                                     batches,
+                                     on_initialize=stop_clipping_after,
+                                     state_keys=FUSED_STATE_KEYS)
+        ready_batches = []
+        actual = train_and_collect(copy.deepcopy(model),
+                                   config(True),
+                                   batches,
+                                   on_initialize=lambda engine: stop_clipping_after(engine, ready_batches),
+                                   state_keys=FUSED_STATE_KEYS)
+        # Steps 1-4 preview and are clipped. Step 5 is clipped without a preview, step 6 keeps its scale
+        # without one, and step 7 previews again.
+        assert [count > 0 for count in ready_batches] == [True, True, True, True, False, False, True]
+        assert expected["skipped_steps"] == actual["skipped_steps"] == 0
+        if persist_ratio == 1.0:
+            for key in ("losses", "fp32_params", *FUSED_STATE_KEYS):
+                for want, got in zip(expected[key], actual[key]):
+                    assert torch.equal(want, got)
+        else:
+            # With a fused share, every previewed clipped step moved committed state to the final scale, which
+            # rounds differently from one update (TestReflowFusedCommitClipping measures that against
+            # ZeRO-Offload). The option only changes where the later steps compute their ranges, so compare the
+            # state with the same share previewing every step: the steps that ran without a preview are fresh
+            # updates at the final scale and agree with its rescaled ones to rounding.
+            for want, got in zip(expected["losses"], actual["losses"]):
+                assert torch.equal(want, got)
+            always = train_and_collect(copy.deepcopy(model),
+                                       config(True, ready_preview="always"),
+                                       batches,
+                                       on_initialize=stop_clipping_after,
+                                       state_keys=FUSED_STATE_KEYS)
+            for key in ("fp32_params", *FUSED_STATE_KEYS):
+                for index, (want, got) in enumerate(zip(always[key], actual[key])):
+                    torch.testing.assert_close(got,
+                                               want,
+                                               rtol=1e-5,
+                                               atol=1e-6,
+                                               msg=lambda m: f"{key} of parameter {index}: {m}")
+
+
 @needs_gpu_accelerator
 class TestReflowBucketRemainderStartsReady(DistributedTest):
     world_size = 1

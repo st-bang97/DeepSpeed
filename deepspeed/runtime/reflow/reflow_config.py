@@ -65,6 +65,14 @@ class ReflowConfig(DeepSpeedConfigModel):
     left to overlap, so a smaller share than ``persist_ratio`` commits more of the state in that pass.
     ``"search"`` searches this share separately on clipped steps. ``None`` uses ``persist_ratio``."""
 
+    ready_preview: Literal["always", "adaptive"] = "always"
+    """When Ready runs for a step whose final gradient scale can differ from the preview scale (gradient
+    clipping or a loss-scale change). ``"always"`` runs it during backward at the preview scale, and a
+    step that ends with another scale computes every range again inside ``step()``. ``"adaptive"`` stops
+    running it during backward once four consecutive steps ended that way: their ranges wait for
+    ``step()`` and are computed once, at the final scale. The first step that keeps the preview scale
+    brings the backward Ready back."""
+
     @model_validator(mode="after")
     def _check_persist_ratio(self):
         cores = self.state_update_cores
