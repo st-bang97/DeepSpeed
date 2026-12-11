@@ -42,22 +42,28 @@ class ReflowConfig(DeepSpeedConfigModel):
     h2d_chunk_size_mib: int = Field(16, ge=1)
     """Maximum MiB per host-to-device transfer of Ready parameters."""
 
-    state_update_cores: Optional[Union[int, Literal["adaptive"]]] = None
-    """Limit worker CPUs used by the background state commit during forward; ``None`` uses all worker CPUs.
-    ``"adaptive"`` paces the commit: it runs on half the cores whenever the optimizer pool was idle long
-    enough in the last step for the slower commit to still fit, and gets cores back when the pool has no
-    idle time left. A commit on fewer cores takes less memory bandwidth away from the main thread."""
+    state_update_cores: Optional[Union[int, Literal["adaptive"]]] = "adaptive"
+    """Worker CPUs used by the background state commit during forward. ``"adaptive"``, the default, paces the
+    commit: it runs on half the cores whenever the optimizer pool was idle long enough in the last step for
+    the slower commit to still fit, and gets cores back when the pool has no idle time left; with several
+    optimizer workers the commit uses every worker CPU. An integer limits the commit to that many worker
+    CPUs and ``None`` gives it all of them. A commit on fewer cores takes less memory bandwidth away from
+    the main thread."""
 
     state_update_backward_cores: Optional[int] = Field(None, ge=1)
     """Limit the state commit's backward CPU mask; ``None`` uses all worker CPUs."""
 
-    persist_ratio: Union[float, Literal["gap", "search"]] = 1.0
+    persist_ratio: Union[float, Literal["gap", "search"]] = "gap"
     """Share of the resident optimizer elements whose FP32 master and moments Persist commits after
     ``step()``. The rest commit during backward in the pass that generates their low-precision weights,
-    which moves 28 instead of 16 + 26 bytes per element (Adam only). ``"gap"`` persists only what the
-    commit can finish between ``step()`` and the first optimizer work of the next step. ``"search"``
-    measures the iteration time of the shares 1.0, 0.5, 0.25 and 0.0 for two steps each, keeps the
-    fastest for 100 steps, then re-measures its neighbours."""
+    which moves 28 instead of 16 + 26 bytes per element (Adam only). ``"gap"``, the default, persists only
+    what the commit can finish between ``step()`` and the first optimizer work of the next step.
+    ``"search"`` measures the iteration time of the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
+    keeps the fastest for 100 steps, then re-measures its neighbours. When gradient clipping is on or the
+    loss scale is dynamic, an unset ``persist_ratio`` keeps ``1.0``: a clipped or rescaled step would move
+    the state a fused Ready committed to the final scale with a pass that rounds differently from one
+    update, and the default configuration keeps matching ZeRO-Offload bit for bit. Set the share to keep
+    a fused commit there."""
 
     persist_ratio_clipped: Optional[Union[float, Literal["gap", "search"]]] = None
     """The share Persist keeps on a step whose final gradient scale differs from the preview (gradient

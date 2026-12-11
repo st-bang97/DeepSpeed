@@ -62,7 +62,9 @@ def test_reflow_block_configures_the_optimizer():
     assert config.zero_config.reflow.h2d_chunk_size_mib == 16
     assert config.zero_config.reflow.bucketwise_worker_affinity == "thread"
     assert config.zero_config.reflow.pin_main_thread is True
-    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.state_update_cores is None
+    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.state_update_cores == "adaptive"
+    assert DeepSpeedConfig(minimal_reflow_config({"state_update_cores":
+                                                  None})).zero_config.reflow.state_update_cores is None
 
     for cores in (1, 4, 8):
         config = DeepSpeedConfig(minimal_reflow_config({"bucketwise_cores_per_worker": cores}))
@@ -79,13 +81,14 @@ def test_reflow_rejects_nonpositive_h2d_chunks(size):
 
 
 def test_reflow_persist_ratio_takes_a_share_or_gap():
-    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.persist_ratio == 1.0
+    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.persist_ratio == "gap"
+    assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio": 1.0})).zero_config.reflow.persist_ratio == 1.0
     assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio": 0.25})).zero_config.reflow.persist_ratio == 0.25
     assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio": 0})).zero_config.reflow.persist_ratio == 0.0
     assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio": "gap"})).zero_config.reflow.persist_ratio == "gap"
     assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.persist_ratio_clipped is None
     clipped = DeepSpeedConfig(minimal_reflow_config({"persist_ratio_clipped": 0.3})).zero_config.reflow
-    assert clipped.persist_ratio == 1.0 and clipped.persist_ratio_clipped == 0.3
+    assert clipped.persist_ratio == "gap" and clipped.persist_ratio_clipped == 0.3
     assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio_clipped":
                                                   "gap"})).zero_config.reflow.persist_ratio_clipped == "gap"
     assert DeepSpeedConfig(minimal_reflow_config({"persist_ratio":
@@ -1320,6 +1323,8 @@ class TestReflowRankCoreBinding(DistributedTest):
             model = SimpleModel(hidden_dim=16, nlayers=2)
             config = get_variant_config(reflow=True, variant="adam")
             config["zero_optimization"]["reduce_bucket_size"] = 1_000_000
+            # The commit masks below are compared with every worker CPU; the default pacing would halve them.
+            config["zero_optimization"]["reflow"] = {"state_update_cores": None}
             if rank_affinity == "partial":
                 with pytest.raises(ValueError, match="partially overlapping rank CPU affinities"):
                     deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
@@ -3260,6 +3265,47 @@ def get_fused_commit_config(reflow,
 
 
 FUSED_STATE_KEYS = ("exp_avg", "exp_avg_sq")
+
+
+@pytest.mark.parametrize(("gradient_clipping", "loss_scale", "reflow", "expected"), [
+    (0.0, None, {}, ("gap", "gap")),
+    (1.0, None, {}, (1.0, 1.0)),
+    (0.0, 0, {}, (1.0, 1.0)),
+    (1.0, None, {
+        "persist_ratio": "gap"
+    }, ("gap", "gap")),
+    (1.0, None, {
+        "persist_ratio_clipped": 0.0
+    }, (1.0, 0.0)),
+],
+                         ids=["unclipped", "clipped", "dynamic-scale", "clipped-asked", "clipped-share-only"])
+@needs_gpu_accelerator
+class TestReflowDefaultPersistRatio(DistributedTest):
+    world_size = 1
+
+    def test_unset_share_keeps_two_passes_when_the_scale_can_change(self, gradient_clipping, loss_scale, reflow,
+                                                                    expected):
+        """The default "gap" applies with clipping off and a fixed loss scale. DeepSpeed clips at 1.0 by
+        default, and a clipped or rescaled step rounds a fused commit differently, so an unset share keeps
+        the two-pass update there; a share that was set is kept."""
+        skip_if_reflow_training_unsupported()
+        if loss_scale is not None and not get_accelerator().is_fp16_supported():
+            pytest.skip("the accelerator does not support FP16")
+        model = SimpleModel(hidden_dim=16, nlayers=2)
+        config = get_variant_config(True, "adamw")
+        config["gradient_clipping"] = gradient_clipping
+        config["zero_optimization"]["reflow"] = reflow
+        if loss_scale is not None:
+            config["bf16"] = {"enabled": False}
+            config["fp16"] = {"enabled": True, "loss_scale": loss_scale}
+        engine, optimizer, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        try:
+            assert optimizer._reflow_persist_ratios == expected
+            assert optimizer._reflow_fused_enabled == any(ratio != 1.0 for ratio in expected)
+            # state_update_cores defaults to "adaptive", which pacing honours with the default single worker.
+            assert optimizer._reflow_pacing is not None
+        finally:
+            engine.destroy()
 
 
 @pytest.mark.parametrize("persist_ratio", [0.0, 0.5])

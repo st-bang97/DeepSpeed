@@ -70,11 +70,24 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                for param in module.parameters()):
             raise ValueError("Reflow requires FP16 or BF16 model parameters; FP32 model parameters "
                              "are not supported.")
+        explicit = getattr(reflow_config, "model_fields_set", set())
+        persist_ratio = reflow_config.persist_ratio
+        # The loss scaler is dynamic for FP16 models only (CreateLossScaler); BF16 trains at scale 1.
+        model_dtype = kwargs.get("model_dtype") or next(
+            (param.dtype for param in module.parameters() if param.is_floating_point()), None)
+        dynamic_scale = kwargs.get("dynamic_loss_scale", False) and model_dtype == torch.float16
+        if "persist_ratio" not in explicit and (kwargs.get("clip_grad", 0.) > 0. or dynamic_scale):
+            # The default "gap" would commit part of the state at the preview scale during backward, and a
+            # clipped or rescaled step moves it to the final scale with a pass that rounds differently from one
+            # update. Unless a share was asked for, keep the two-pass update, which matches ZeRO-Offload bit
+            # for bit.
+            persist_ratio = 1.0
         clipped = reflow_config.persist_ratio_clipped
-        ratios = (reflow_config.persist_ratio, reflow_config.persist_ratio if clipped is None else clipped)
+        ratios = (persist_ratio, persist_ratio if clipped is None else clipped)
         if hasattr(init_optimizer, "ds_opt_lion") and any(ratio != 1.0 for ratio in ratios):
-            logger.warning("zero_optimization.reflow.persist_ratio applies to Adam; ReflowCPULion has no fused "
-                           "commit, so Persist keeps every element.")
+            if explicit & {"persist_ratio", "persist_ratio_clipped"}:
+                logger.warning("zero_optimization.reflow.persist_ratio applies to Adam; ReflowCPULion has no fused "
+                               "commit, so Persist keeps every element.")
             ratios = (1.0, 1.0)
         # (backward window, final pass of a clipped or rescaled step)
         self._reflow_persist_ratios = ratios
@@ -353,8 +366,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
         if self._reflow_pacing is not None and max_bucketwise_workers != 1:
             # The pacing reads one pool thread's timeline: commit, then the Ready tasks queued behind it.
-            logger.warning("Reflow state_update_cores='adaptive' needs a single optimizer worker; the state commit "
-                           "keeps every worker core.")
+            if "state_update_cores" in getattr(self._reflow_config, "model_fields_set", set()):
+                logger.warning("Reflow state_update_cores='adaptive' needs a single optimizer worker; the state "
+                               "commit keeps every worker core.")
             self._reflow_pacing = None
         self._ready_batches = {}
         self._bucketwise_update_submit = _submit_bucketwise_task

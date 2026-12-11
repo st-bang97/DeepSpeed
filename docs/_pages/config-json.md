@@ -739,9 +739,9 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
     "bucketwise_worker_affinity": "thread",
     "bucketwise_cores_per_worker": null,
     "h2d_chunk_size_mib": 16,
-    "state_update_cores": null,
+    "state_update_cores": "adaptive",
     "state_update_backward_cores": null,
-    "persist_ratio": 1.0,
+    "persist_ratio": "gap",
     "persist_ratio_clipped": null,
     "ready_preview": "always"
   }
@@ -804,7 +804,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| Limit worker CPU IDs available to the background optimizer-state commit during forward. When unset, all worker CPUs are available. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left. | `null` |
+| Worker CPU IDs available to the background optimizer-state commit during forward. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left; with several optimizer workers the commit uses every worker CPU. An integer caps the commit to that many CPUs; `null` makes all worker CPUs available. | `"adaptive"` |
 
 ***state_update_backward_cores***: [integer or null]
 
@@ -816,7 +816,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| Share of the resident optimizer elements whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. Applies to Adam; Lion keeps every element on Persist. | `1.0` |
+| Share of the resident optimizer elements whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (the default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Applies to Adam; Lion keeps every element on Persist. | `"gap"` |
 
 ***persist_ratio_clipped***: [number, "gap", "search" or null]
 
