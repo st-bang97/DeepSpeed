@@ -397,66 +397,77 @@ Reflow_Adam_Optimizer reflow_snapshot_param_opt(int optimizer_id,
     return *opt;
 }
 
-void reflow_check_halfgrad_types(const char* name,
-                                 const torch::Tensor& params,
-                                 const torch::Tensor& grads,
-                                 const torch::Tensor* half_params)
+// The prologue every Adam Ready entry point shares: contiguity and dtype checks, the optimizer
+// snapshot for this step, the thread budget, the dtype dispatch, and running the kernel now or on
+// the deferred work. ``make_kernel(opt, params, grad, momentum, variance, output)`` gets the typed
+// pointers and returns the (start, size) kernel of one entry point; ``half_params`` is null for a
+// kernel without an output.
+template <typename MakeKernel>
+int reflow_adam_halfgrad_entry(const char* name,
+                               int optimizer_id,
+                               size_t step,
+                               float lr,
+                               float beta1,
+                               float beta2,
+                               float epsilon,
+                               float weight_decay,
+                               bool bias_correction,
+                               torch::Tensor& params_fp32,
+                               torch::Tensor& grads,
+                               torch::Tensor& exp_avg,
+                               torch::Tensor& exp_avg_sq,
+                               torch::Tensor* half_params,
+                               bool writes_state,
+                               ReflowReadyWork* work,
+                               size_t destination_offset,
+                               std::shared_ptr<ReflowReadyEvent> ready_event,
+                               MakeKernel make_kernel)
 {
-    if (params.scalar_type() != torch::kFloat32) {
-        throw std::runtime_error(std::string(name) + " expects FP32 params tensor");
+    TORCH_CHECK(!work || (half_params && half_params->is_contiguous()),
+                "Deferred Ready requires contiguous output");
+    auto params_c = params_fp32.contiguous();
+    auto grads_c = grads.contiguous();
+    auto exp_avg_c = exp_avg.contiguous();
+    auto exp_avg_sq_c = exp_avg_sq.contiguous();
+    torch::Tensor half_params_c = half_params ? half_params->contiguous() : torch::Tensor();
+    if (writes_state) {
+        // The commit writes through these views; a copy made by contiguous() would be lost.
+        TORCH_CHECK(params_c.is_alias_of(params_fp32) && exp_avg_c.is_alias_of(exp_avg) &&
+                        exp_avg_sq_c.is_alias_of(exp_avg_sq),
+                    std::string(name) + " needs contiguous master and moment tensors");
     }
-    if (grads.scalar_type() != torch::kFloat16 && grads.scalar_type() != torch::kBFloat16) {
-        throw std::runtime_error(std::string(name) + " expects FP16 or BF16 gradient tensor");
-    }
-    if (half_params && half_params->scalar_type() != grads.scalar_type()) {
-        throw std::runtime_error(std::string(name) + " expects half_params of the gradient dtype");
-    }
-}
 
-// Call dispatch(half, state) for the supported gradient/state dtype pair.
-template <typename Dispatch>
-void reflow_dispatch_half_state(const char* name,
-                                c10::ScalarType grad_type,
-                                c10::ScalarType state_type,
-                                Dispatch dispatch)
-{
-#if defined(__AVX512__) || defined(__AVX256__)
-    if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
-        dispatch(c10::Half{}, float{});
-    } else if (grad_type == torch::kFloat16 && state_type == torch::kFloat16) {
-        dispatch(c10::Half{}, c10::Half{});
-    } else if (grad_type == torch::kBFloat16 && state_type == torch::kFloat32) {
-        dispatch(c10::BFloat16{}, float{});
-    } else if (grad_type == torch::kBFloat16 && state_type == torch::kBFloat16) {
-        dispatch(c10::BFloat16{}, c10::BFloat16{});
-    } else
-#endif
-    {
-        throw std::runtime_error(std::string(name) +
-                                 ": unsupported combination of store/grad/state dtypes");
-    }
-}
+    const size_t param_size = params_c.numel();
+    if (param_size == 0) { return 0; }
+    reflow_check_halfgrad_types(name, params_c, grads_c, half_params ? &half_params_c : nullptr);
 
-// Run a Ready kernel now on the caller's team, or hand it to the deferred work.
-template <typename Kernel>
-void reflow_run_or_defer(ReflowReadyWork* work,
-                         size_t destination_offset,
-                         unsigned int threads,
-                         const torch::Tensor& output,
-                         std::vector<torch::Tensor> inputs,
-                         Kernel kernel,
-                         std::shared_ptr<ReflowReadyEvent> ready_event,
-                         size_t param_size)
-{
-    if (work) {
-        work->add(
-            destination_offset, threads, output, std::move(inputs), std::move(kernel), ready_event);
-        return;
-    }
-    const int previous_threads = omp_get_max_threads();
-    omp_set_num_threads(threads);
-    kernel(0, param_size);
-    omp_set_num_threads(previous_threads);
+    Reflow_Adam_Optimizer worker_opt = reflow_snapshot_param_opt(
+        optimizer_id, step, lr, beta1, beta2, epsilon, weight_decay, bias_correction);
+    // Honor the worker's CPU affinity to avoid oversubscribing its pinned cores.
+    const unsigned int threads =
+        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
+    worker_opt.single_ready_writer = work != nullptr;
+    auto dispatch = [&](auto half, auto state) {
+        using Half = decltype(half);
+        using State = decltype(state);
+        auto kernel =
+            make_kernel(worker_opt,
+                        params_c.data_ptr<float>(),
+                        grads_c.data_ptr<Half>(),
+                        exp_avg_c.data_ptr<State>(),
+                        exp_avg_sq_c.data_ptr<State>(),
+                        half_params ? half_params_c.data_ptr<Half>() : static_cast<Half*>(nullptr));
+        reflow_run_or_defer(work,
+                            destination_offset,
+                            threads,
+                            half_params_c,
+                            {params_c, grads_c, exp_avg_c, exp_avg_sq_c},
+                            std::move(kernel),
+                            ready_event,
+                            param_size);
+    };
+    reflow_dispatch_half_state(name, grads_c.scalar_type(), exp_avg_c.scalar_type(), dispatch);
+    return 0;
 }
 
 }  // namespace
@@ -486,55 +497,43 @@ int reflow_ds_adam_step_params_halfgrad(int optimizer_id,
 {
     // Encode direction in the scale so SIMD and scalar tails share the same gradient transform.
     if (maximize) { combined_scale = -combined_scale; }
-    TORCH_CHECK(!work || half_params.is_contiguous(), "Deferred Ready requires contiguous output");
-    auto params_c = params_fp32.contiguous();
-    auto grads_c = grads.contiguous();
-    auto exp_avg_c = exp_avg.contiguous();
-    auto exp_avg_sq_c = exp_avg_sq.contiguous();
-    auto half_params_c = half_params.contiguous();
-
-    const size_t param_size = params_c.numel();
-    if (param_size == 0) { return 0; }
-    reflow_check_halfgrad_types(
-        "reflow_ds_adam_step_params_halfgrad", params_c, grads_c, &half_params_c);
-
-    Reflow_Adam_Optimizer worker_opt = reflow_snapshot_param_opt(
-        optimizer_id, step, lr, beta1, beta2, epsilon, weight_decay, bias_correction);
-    // Honor the worker's CPU affinity to avoid oversubscribing its pinned cores.
-    unsigned int reflow_max_omp_threads =
-        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
-    worker_opt.single_ready_writer = work != nullptr;
-    auto dispatch = [&](auto half, auto state) {
-        using Half = decltype(half);
-        using State = decltype(state);
-        auto* params = params_c.data_ptr<float>();
-        auto* grad = grads_c.data_ptr<Half>();
-        auto* momentum = exp_avg_c.data_ptr<State>();
-        auto* variance = exp_avg_sq_c.data_ptr<State>();
-        auto* output = half_params_c.data_ptr<Half>();
-        auto kernel = [=](size_t start, size_t size) mutable {
-            worker_opt.Step_8_FP16_HalfGrad<Half, Half, State>(params + start,
-                                                               grad + start,
-                                                               momentum + start,
-                                                               variance + start,
-                                                               size,
-                                                               output + start,
-                                                               combined_scale);
-        };
-        reflow_run_or_defer(work,
-                            destination_offset,
-                            reflow_max_omp_threads,
-                            half_params_c,
-                            {params_c, grads_c, exp_avg_c, exp_avg_sq_c},
-                            std::move(kernel),
-                            ready_event,
-                            param_size);
-    };
-    reflow_dispatch_half_state("reflow_ds_adam_step_params_halfgrad",
-                               grads_c.scalar_type(),
-                               exp_avg_c.scalar_type(),
-                               dispatch);
-    return 0;
+    return reflow_adam_halfgrad_entry("reflow_ds_adam_step_params_halfgrad",
+                                      optimizer_id,
+                                      step,
+                                      lr,
+                                      beta1,
+                                      beta2,
+                                      epsilon,
+                                      weight_decay,
+                                      bias_correction,
+                                      params_fp32,
+                                      grads,
+                                      exp_avg,
+                                      exp_avg_sq,
+                                      &half_params,
+                                      /*writes_state=*/false,
+                                      work,
+                                      destination_offset,
+                                      ready_event,
+                                      [&](Reflow_Adam_Optimizer& opt,
+                                          float* params,
+                                          auto* grad,
+                                          auto* momentum,
+                                          auto* variance,
+                                          auto* output) {
+                                          using Half = std::remove_pointer_t<decltype(grad)>;
+                                          using State = std::remove_pointer_t<decltype(momentum)>;
+                                          return [=](size_t start, size_t size) mutable {
+                                              opt.Step_8_FP16_HalfGrad<Half, Half, State>(
+                                                  params + start,
+                                                  grad + start,
+                                                  momentum + start,
+                                                  variance + start,
+                                                  size,
+                                                  output + start,
+                                                  combined_scale);
+                                          };
+                                      });
 }
 
 /* Fused Ready: the FP16/BF16 params plus the FP32 master and the moments of every block whose
@@ -563,60 +562,45 @@ int reflow_ds_adam_fused_step_halfgrad(int optimizer_id,
 {
     TORCH_CHECK(commit_log, "A fused Ready needs a commit log");
     if (maximize) { combined_scale = -combined_scale; }
-    TORCH_CHECK(!work || half_params.is_contiguous(), "Deferred Ready requires contiguous output");
-    auto params_c = params_fp32.contiguous();
-    auto grads_c = grads.contiguous();
-    auto exp_avg_c = exp_avg.contiguous();
-    auto exp_avg_sq_c = exp_avg_sq.contiguous();
-    auto half_params_c = half_params.contiguous();
-    // The commit writes through these views; a copy made by contiguous() would be lost.
-    TORCH_CHECK(params_c.is_alias_of(params_fp32) && exp_avg_c.is_alias_of(exp_avg) &&
-                    exp_avg_sq_c.is_alias_of(exp_avg_sq),
-                "A fused Ready needs contiguous master and moment tensors");
-
-    const size_t param_size = params_c.numel();
-    if (param_size == 0) { return 0; }
-    reflow_check_halfgrad_types(
-        "reflow_ds_adam_fused_step_halfgrad", params_c, grads_c, &half_params_c);
-
-    Reflow_Adam_Optimizer worker_opt = reflow_snapshot_param_opt(
-        optimizer_id, step, lr, beta1, beta2, epsilon, weight_decay, bias_correction);
-    unsigned int reflow_max_omp_threads =
-        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
-    worker_opt.single_ready_writer = work != nullptr;
-    auto dispatch = [&](auto half, auto state) {
-        using Half = decltype(half);
-        using State = decltype(state);
-        auto* params = params_c.data_ptr<float>();
-        auto* grad = grads_c.data_ptr<Half>();
-        auto* momentum = exp_avg_c.data_ptr<State>();
-        auto* variance = exp_avg_sq_c.data_ptr<State>();
-        auto* output = half_params_c.data_ptr<Half>();
-        auto kernel = [=](size_t start, size_t size) mutable {
-            worker_opt.Step_8_Fused_HalfGrad<Half, Half, State>(params + start,
-                                                                grad + start,
-                                                                momentum + start,
-                                                                variance + start,
-                                                                size,
-                                                                output + start,
-                                                                combined_scale,
-                                                                commit_log.get(),
-                                                                log_base + start);
-        };
-        reflow_run_or_defer(work,
-                            destination_offset,
-                            reflow_max_omp_threads,
-                            half_params_c,
-                            {params_c, grads_c, exp_avg_c, exp_avg_sq_c},
-                            std::move(kernel),
-                            ready_event,
-                            param_size);
-    };
-    reflow_dispatch_half_state("reflow_ds_adam_fused_step_halfgrad",
-                               grads_c.scalar_type(),
-                               exp_avg_c.scalar_type(),
-                               dispatch);
-    return 0;
+    return reflow_adam_halfgrad_entry("reflow_ds_adam_fused_step_halfgrad",
+                                      optimizer_id,
+                                      step,
+                                      lr,
+                                      beta1,
+                                      beta2,
+                                      epsilon,
+                                      weight_decay,
+                                      bias_correction,
+                                      params_fp32,
+                                      grads,
+                                      exp_avg,
+                                      exp_avg_sq,
+                                      &half_params,
+                                      /*writes_state=*/true,
+                                      work,
+                                      destination_offset,
+                                      ready_event,
+                                      [&](Reflow_Adam_Optimizer& opt,
+                                          float* params,
+                                          auto* grad,
+                                          auto* momentum,
+                                          auto* variance,
+                                          auto* output) {
+                                          using Half = std::remove_pointer_t<decltype(grad)>;
+                                          using State = std::remove_pointer_t<decltype(momentum)>;
+                                          return [=](size_t start, size_t size) mutable {
+                                              opt.Step_8_Fused_HalfGrad<Half, Half, State>(
+                                                  params + start,
+                                                  grad + start,
+                                                  momentum + start,
+                                                  variance + start,
+                                                  size,
+                                                  output + start,
+                                                  combined_scale,
+                                                  commit_log.get(),
+                                                  log_base + start);
+                                          };
+                                      });
 }
 
 // Turn a fused step committed at old_scale into the step at new_scale, regenerating the params.
@@ -644,58 +628,44 @@ int reflow_ds_adam_rescale_halfgrad(int optimizer_id,
         old_scale = -old_scale;
         new_scale = -new_scale;
     }
-    TORCH_CHECK(!work || half_params.is_contiguous(), "Deferred Ready requires contiguous output");
-    auto params_c = params_fp32.contiguous();
-    auto grads_c = grads.contiguous();
-    auto exp_avg_c = exp_avg.contiguous();
-    auto exp_avg_sq_c = exp_avg_sq.contiguous();
-    auto half_params_c = half_params.contiguous();
-    TORCH_CHECK(params_c.is_alias_of(params_fp32) && exp_avg_c.is_alias_of(exp_avg) &&
-                    exp_avg_sq_c.is_alias_of(exp_avg_sq),
-                "A rescale needs contiguous master and moment tensors");
-
-    const size_t param_size = params_c.numel();
-    if (param_size == 0) { return 0; }
-    reflow_check_halfgrad_types(
-        "reflow_ds_adam_rescale_halfgrad", params_c, grads_c, &half_params_c);
-
-    Reflow_Adam_Optimizer worker_opt = reflow_snapshot_param_opt(
-        optimizer_id, step, lr, beta1, beta2, epsilon, weight_decay, bias_correction);
-    unsigned int reflow_max_omp_threads =
-        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
-    worker_opt.single_ready_writer = work != nullptr;
-    auto dispatch = [&](auto half, auto state) {
-        using Half = decltype(half);
-        using State = decltype(state);
-        auto* params = params_c.data_ptr<float>();
-        auto* grad = grads_c.data_ptr<Half>();
-        auto* momentum = exp_avg_c.data_ptr<State>();
-        auto* variance = exp_avg_sq_c.data_ptr<State>();
-        auto* output = half_params_c.data_ptr<Half>();
-        auto kernel = [=](size_t start, size_t size) mutable {
-            worker_opt.Step_8_Rescale_HalfGrad<Half, Half, State>(params + start,
-                                                                  grad + start,
-                                                                  momentum + start,
-                                                                  variance + start,
-                                                                  size,
-                                                                  output + start,
-                                                                  old_scale,
-                                                                  new_scale);
-        };
-        reflow_run_or_defer(work,
-                            destination_offset,
-                            reflow_max_omp_threads,
-                            half_params_c,
-                            {params_c, grads_c, exp_avg_c, exp_avg_sq_c},
-                            std::move(kernel),
-                            ready_event,
-                            param_size);
-    };
-    reflow_dispatch_half_state("reflow_ds_adam_rescale_halfgrad",
-                               grads_c.scalar_type(),
-                               exp_avg_c.scalar_type(),
-                               dispatch);
-    return 0;
+    return reflow_adam_halfgrad_entry("reflow_ds_adam_rescale_halfgrad",
+                                      optimizer_id,
+                                      step,
+                                      lr,
+                                      beta1,
+                                      beta2,
+                                      epsilon,
+                                      weight_decay,
+                                      bias_correction,
+                                      params_fp32,
+                                      grads,
+                                      exp_avg,
+                                      exp_avg_sq,
+                                      &half_params,
+                                      /*writes_state=*/true,
+                                      work,
+                                      destination_offset,
+                                      ready_event,
+                                      [&](Reflow_Adam_Optimizer& opt,
+                                          float* params,
+                                          auto* grad,
+                                          auto* momentum,
+                                          auto* variance,
+                                          auto* output) {
+                                          using Half = std::remove_pointer_t<decltype(grad)>;
+                                          using State = std::remove_pointer_t<decltype(momentum)>;
+                                          return [=](size_t start, size_t size) mutable {
+                                              opt.Step_8_Rescale_HalfGrad<Half, Half, State>(
+                                                  params + start,
+                                                  grad + start,
+                                                  momentum + start,
+                                                  variance + start,
+                                                  size,
+                                                  output + start,
+                                                  old_scale,
+                                                  new_scale);
+                                          };
+                                      });
 }
 
 // Undo a fused step, up to rounding, on the caller's team.
@@ -715,51 +685,43 @@ int reflow_ds_adam_rollback_halfgrad(int optimizer_id,
                                      bool maximize)
 {
     if (maximize) { combined_scale = -combined_scale; }
-    auto params_c = params_fp32.contiguous();
-    auto grads_c = grads.contiguous();
-    auto exp_avg_c = exp_avg.contiguous();
-    auto exp_avg_sq_c = exp_avg_sq.contiguous();
-    TORCH_CHECK(params_c.is_alias_of(params_fp32) && exp_avg_c.is_alias_of(exp_avg) &&
-                    exp_avg_sq_c.is_alias_of(exp_avg_sq),
-                "A rollback needs contiguous master and moment tensors");
-
-    const size_t param_size = params_c.numel();
-    if (param_size == 0) { return 0; }
-    reflow_check_halfgrad_types("reflow_ds_adam_rollback_halfgrad", params_c, grads_c, nullptr);
-
-    Reflow_Adam_Optimizer worker_opt = reflow_snapshot_param_opt(
-        optimizer_id, step, lr, beta1, beta2, epsilon, weight_decay, bias_correction);
-    unsigned int reflow_max_omp_threads =
-        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
-    auto dispatch = [&](auto half, auto state) {
-        using Half = decltype(half);
-        using State = decltype(state);
-        auto* params = params_c.data_ptr<float>();
-        auto* grad = grads_c.data_ptr<Half>();
-        auto* momentum = exp_avg_c.data_ptr<State>();
-        auto* variance = exp_avg_sq_c.data_ptr<State>();
-        auto kernel = [=](size_t start, size_t size) mutable {
-            worker_opt.Step_8_Rollback_HalfGrad<Half, State>(params + start,
-                                                             grad + start,
-                                                             momentum + start,
-                                                             variance + start,
-                                                             size,
-                                                             combined_scale);
-        };
-        reflow_run_or_defer(nullptr,
-                            0,
-                            reflow_max_omp_threads,
-                            torch::Tensor(),
-                            {},
-                            std::move(kernel),
-                            nullptr,
-                            param_size);
-    };
-    reflow_dispatch_half_state("reflow_ds_adam_rollback_halfgrad",
-                               grads_c.scalar_type(),
-                               exp_avg_c.scalar_type(),
-                               dispatch);
-    return 0;
+    return reflow_adam_halfgrad_entry("reflow_ds_adam_rollback_halfgrad",
+                                      optimizer_id,
+                                      step,
+                                      lr,
+                                      beta1,
+                                      beta2,
+                                      epsilon,
+                                      weight_decay,
+                                      bias_correction,
+                                      params_fp32,
+                                      grads,
+                                      exp_avg,
+                                      exp_avg_sq,
+                                      nullptr,
+                                      /*writes_state=*/true,
+                                      nullptr,
+                                      0,
+                                      nullptr,
+                                      [&](Reflow_Adam_Optimizer& opt,
+                                          float* params,
+                                          auto* grad,
+                                          auto* momentum,
+                                          auto* variance,
+                                          auto* output) {
+                                          using Half = std::remove_pointer_t<decltype(grad)>;
+                                          using State = std::remove_pointer_t<decltype(momentum)>;
+                                          return [=](size_t start, size_t size) mutable {
+                                              (void)output;
+                                              opt.Step_8_Rollback_HalfGrad<Half, State>(
+                                                  params + start,
+                                                  grad + start,
+                                                  momentum + start,
+                                                  variance + start,
+                                                  size,
+                                                  combined_scale);
+                                          };
+                                      });
 }
 
 // Commit the FP32 master and optimizer state from half-precision gradients.

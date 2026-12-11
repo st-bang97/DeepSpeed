@@ -3,8 +3,8 @@
 
 # DeepSpeed Team
 
-from pydantic import Field, model_validator
-from typing import Literal, Optional, Union
+from pydantic import Field
+from typing import Annotated, Literal, Optional, Union
 
 from deepspeed.runtime.config_utils import DeepSpeedConfigModel
 
@@ -42,7 +42,7 @@ class ReflowConfig(DeepSpeedConfigModel):
     h2d_chunk_size_mib: int = Field(16, ge=1)
     """Maximum MiB per host-to-device transfer of Ready parameters."""
 
-    state_update_cores: Optional[Union[int, Literal["adaptive"]]] = "adaptive"
+    state_update_cores: Optional[Union[Annotated[int, Field(ge=1)], Literal["adaptive"]]] = "adaptive"
     """Worker CPUs used by the background state commit during forward. ``"adaptive"``, the default, paces the
     commit: it runs on half the cores whenever the optimizer pool was idle long enough in the last step for
     the slower commit to still fit, and gets cores back when the pool has no idle time left; with several
@@ -53,7 +53,7 @@ class ReflowConfig(DeepSpeedConfigModel):
     state_update_backward_cores: Optional[int] = Field(None, ge=1)
     """Limit the state commit's backward CPU mask; ``None`` uses all worker CPUs."""
 
-    persist_ratio: Union[float, Literal["gap", "search"]] = "gap"
+    persist_ratio: Union[Annotated[float, Field(ge=0.0, le=1.0)], Literal["gap", "search"]] = "gap"
     """Share of the resident optimizer elements whose FP32 master and moments Persist commits after
     ``step()``. The rest commit during backward in the pass that generates their low-precision weights,
     which moves 28 instead of 16 + 26 bytes per element (Adam only). ``"gap"``, the default, persists only
@@ -65,7 +65,7 @@ class ReflowConfig(DeepSpeedConfigModel):
     update, and the default configuration keeps matching ZeRO-Offload bit for bit. Set the share to keep
     a fused commit there."""
 
-    persist_ratio_clipped: Optional[Union[float, Literal["gap", "search"]]] = None
+    persist_ratio_clipped: Optional[Union[Annotated[float, Field(ge=0.0, le=1.0)], Literal["gap", "search"]]] = None
     """The share Persist keeps on a step whose final gradient scale differs from the preview (gradient
     clipping or a loss-scale change). Such a step reruns every range inside ``step()``, with no backward
     left to overlap, so a smaller share than ``persist_ratio`` commits more of the state in that pass.
@@ -79,13 +79,19 @@ class ReflowConfig(DeepSpeedConfigModel):
     ``step()`` and are computed once, at the final scale. The first step that keeps the preview scale
     brings the backward Ready back."""
 
-    @model_validator(mode="after")
-    def _check_persist_ratio(self):
-        cores = self.state_update_cores
-        if cores is not None and cores != "adaptive" and cores < 1:
-            raise ValueError(f"state_update_cores must be at least 1 or 'adaptive', got {cores}")
-        for name in ("persist_ratio", "persist_ratio_clipped"):
-            ratio = getattr(self, name)
-            if ratio is not None and ratio not in ("gap", "search") and not 0.0 <= ratio <= 1.0:
-                raise ValueError(f"{name} must be between 0 and 1, 'gap' or 'search', got {ratio}")
-        return self
+    def persist_ratios(self, scale_may_change, fused_commit_supported):
+        """The shares Persist keeps in (the backward window, the final pass of a clipped or rescaled step).
+
+        An unset ``persist_ratio`` stays 1.0 when the final gradient scale can differ from the preview scale
+        (gradient clipping or a dynamic loss scale): a clipped or rescaled step moves what a fused Ready committed
+        to the final scale with a pass that rounds differently from one update, and the default configuration
+        matches ZeRO-Offload bit for bit. Without a fused commit (Lion) every element stays on Persist; the second
+        value says whether that overrode a share the user set."""
+        backward = self.persist_ratio
+        if "persist_ratio" not in self.model_fields_set and scale_may_change:
+            backward = 1.0
+        clipped = self.persist_ratio_clipped
+        ratios = (backward, backward if clipped is None else clipped)
+        if fused_commit_supported or all(ratio == 1.0 for ratio in ratios):
+            return ratios, False
+        return (1.0, 1.0), bool(self.model_fields_set & {"persist_ratio", "persist_ratio_clipped"})

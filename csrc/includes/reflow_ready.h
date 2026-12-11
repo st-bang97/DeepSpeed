@@ -28,6 +28,16 @@
 #endif
 #include "reflow_cpu_affinity.h"
 
+// One iteration of a busy wait: a pause on x86, a yield elsewhere.
+inline void reflow_cpu_relax()
+{
+#if defined(__AVX512__) || defined(__AVX256__)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
 // The element spans of a fused Ready whose FP32 master and moments were committed. Writers record
 // the blocks they committed; the blocks whose gradients were not finite are left to Persist.
 class ReflowCommitLog {
@@ -354,11 +364,7 @@ private:
                 range.ready.store(true, std::memory_order_release);
             } else {
                 while (!range.ready.load(std::memory_order_acquire) && !halted()) {
-#if defined(__AVX512__) || defined(__AVX256__)
-                    _mm_pause();
-#else
-                    std::this_thread::yield();
-#endif
+                    reflow_cpu_relax();
                 }
                 if (halted()) return false;
             }
@@ -478,11 +484,7 @@ private:
                 if (appended_.load(std::memory_order_acquire) > next ||
                     stop_flag_.load(std::memory_order_acquire))
                     break;
-#if defined(__AVX512__) || defined(__AVX256__)
-                _mm_pause();
-#else
-                std::this_thread::yield();
-#endif
+                reflow_cpu_relax();
             }
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -593,4 +595,73 @@ inline void reflow_ready_loop(size_t size,
         if (wrote && streaming) _mm_sfence();
 #endif
     }
+}
+
+// ---- Shared by the Adam and Lion Ready entry points
+// -------------------------------------------------
+
+inline void reflow_check_halfgrad_types(const char* name,
+                                        const torch::Tensor& params,
+                                        const torch::Tensor& grads,
+                                        const torch::Tensor* half_params)
+{
+    if (params.scalar_type() != torch::kFloat32) {
+        throw std::runtime_error(std::string(name) + " expects FP32 params tensor");
+    }
+    if (grads.scalar_type() != torch::kFloat16 && grads.scalar_type() != torch::kBFloat16) {
+        throw std::runtime_error(std::string(name) + " expects FP16 or BF16 gradient tensor");
+    }
+    if (half_params && half_params->scalar_type() != grads.scalar_type()) {
+        throw std::runtime_error(std::string(name) + " expects half_params of the gradient dtype");
+    }
+}
+
+// Call dispatch(half, state) for the supported gradient/state dtype pair.
+template <typename Dispatch>
+void reflow_dispatch_half_state(const char* name,
+                                c10::ScalarType grad_type,
+                                c10::ScalarType state_type,
+                                Dispatch dispatch)
+{
+#if defined(__AVX512__) || defined(__AVX256__)
+    if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
+        dispatch(c10::Half{}, float{});
+    } else if (grad_type == torch::kFloat16 && state_type == torch::kFloat16) {
+        dispatch(c10::Half{}, c10::Half{});
+    } else if (grad_type == torch::kBFloat16 && state_type == torch::kFloat32) {
+        dispatch(c10::BFloat16{}, float{});
+    } else if (grad_type == torch::kBFloat16 && state_type == torch::kBFloat16) {
+        dispatch(c10::BFloat16{}, c10::BFloat16{});
+    } else
+#endif
+    {
+        throw std::runtime_error(std::string(name) +
+                                 ": unsupported combination of store/grad/state dtypes");
+    }
+}
+
+// Run a Ready kernel now on the caller's team, or hand it to the deferred work.
+template <typename Kernel>
+void reflow_run_or_defer(ReflowReadyWork* work,
+                         size_t destination_offset,
+                         unsigned int threads,
+                         const torch::Tensor& output,
+                         std::vector<torch::Tensor> inputs,
+                         Kernel kernel,
+                         std::shared_ptr<ReflowReadyEvent> ready_event,
+                         size_t param_size)
+{
+    if (work) {
+        work->add(
+            destination_offset, threads, output, std::move(inputs), std::move(kernel), ready_event);
+        return;
+    }
+#ifdef _OPENMP
+    const int previous_threads = omp_get_max_threads();
+    omp_set_num_threads(threads);
+    kernel(0, param_size);
+    omp_set_num_threads(previous_threads);
+#else
+    kernel(0, param_size);
+#endif
 }

@@ -58,11 +58,9 @@ class ReadyBatch:
     def discard(self):
         with self.lock:
             self.closed = True
-            for work in self.staged:
+            for work in (*self.staged, *self.submitted):
                 work.cancel()
             self.staged.clear()
-            for work in self.submitted:
-                work.cancel()
 
     def run(self):
         stream = self.optimizer._bucketwise_h2d_stream
@@ -85,7 +83,7 @@ class ReadyBatch:
                 for work in works:
                     engine.wait(work)
                 with self.lock:
-                    self.submitted = [work for work in self.submitted if work not in works]
+                    del self.submitted[:len(works)]  # appends only ever extend the tail
             if started:
                 # All writers have returned from copy submission, including any prefix
                 # of a cancelled job. One stream event protects all their pinned slots.

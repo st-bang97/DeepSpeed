@@ -514,6 +514,11 @@ def clip_range_to_valid_partition(valid_partition_element_count, dest_offset, nu
     return (int(dest_offset), int(clipped_num_elements))
 
 
+def running_mean(previous, value):
+    """The smoothed measurement the Persist budget tracks: the first observation, then the mean with the last."""
+    return value if previous is None else 0.5 * (previous + value)
+
+
 def clip_ranges_to_valid_partition(ranges, valid_partition_element_count):
     """Clamp a list of (offset, size) ranges to the valid partition, dropping empties."""
     clipped = []

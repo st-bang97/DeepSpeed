@@ -274,22 +274,8 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
     const size_t param_size = params_c.numel();
     if (param_size == 0) { return 0; }
 
-    c10::ScalarType param_type = at::typeMetaToScalarType(params_c.options().dtype());
-    c10::ScalarType grad_type = at::typeMetaToScalarType(grads_c.options().dtype());
-    c10::ScalarType state_type = at::typeMetaToScalarType(exp_avg_c.options().dtype());
-    c10::ScalarType store_type = at::typeMetaToScalarType(half_params_c.options().dtype());
-
-    if (param_type != torch::kFloat32) {
-        throw std::runtime_error("reflow_ds_lion_step_params_halfgrad expects FP32 params tensor");
-    }
-    if (grad_type != torch::kFloat16 && grad_type != torch::kBFloat16) {
-        throw std::runtime_error(
-            "reflow_ds_lion_step_params_halfgrad expects FP16 or BF16 gradient tensor");
-    }
-    if (store_type != torch::kFloat16 && store_type != torch::kBFloat16) {
-        throw std::runtime_error(
-            "reflow_ds_lion_step_params_halfgrad expects FP16 or BF16 half_params tensor");
-    }
+    reflow_check_halfgrad_types(
+        "reflow_ds_lion_step_params_halfgrad", params_c, grads_c, &half_params_c);
 
     ReflowLionOptimizerPair& pair = s_reflow_lion_optimizers[optimizer_id];
     std::shared_ptr<Reflow_Lion_Optimizer> opt = pair.param_opt;
@@ -325,39 +311,19 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
                                                                output + start,
                                                                combined_scale);
         };
-        if (work) {
-            work->add(destination_offset,
-                      reflow_max_omp_threads,
-                      half_params_c,
-                      {params_c, grads_c, exp_avg_c},
-                      std::move(kernel),
-                      ready_event);
-        } else {
-            const int previous_threads = omp_get_max_threads();
-            omp_set_num_threads(reflow_max_omp_threads);
-            kernel(0, param_size);
-            omp_set_num_threads(previous_threads);
-        }
+        reflow_run_or_defer(work,
+                            destination_offset,
+                            reflow_max_omp_threads,
+                            half_params_c,
+                            {params_c, grads_c, exp_avg_c},
+                            std::move(kernel),
+                            ready_event,
+                            param_size);
     };
-#if defined(__AVX512__) || defined(__AVX256__)
-    if (store_type == grad_type && grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
-        dispatch(c10::Half{}, float{});
-    } else if (store_type == grad_type && grad_type == torch::kFloat16 &&
-               state_type == torch::kFloat16) {
-        dispatch(c10::Half{}, c10::Half{});
-    } else if (store_type == grad_type && grad_type == torch::kBFloat16 &&
-               state_type == torch::kFloat32) {
-        dispatch(c10::BFloat16{}, float{});
-    } else if (store_type == grad_type && grad_type == torch::kBFloat16 &&
-               state_type == torch::kBFloat16) {
-        dispatch(c10::BFloat16{}, c10::BFloat16{});
-    } else
-#endif
-    {
-        throw std::runtime_error(
-            "reflow_ds_lion_step_params_halfgrad: unsupported combination of store/grad/state "
-            "dtypes");
-    }
+    reflow_dispatch_half_state("reflow_ds_lion_step_params_halfgrad",
+                               grads_c.scalar_type(),
+                               exp_avg_c.scalar_type(),
+                               dispatch);
     return 0;
 }
 
