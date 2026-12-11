@@ -118,6 +118,31 @@ def test_reflow_persist_ratios_follow_the_scale_and_the_optimizer(reflow, scale_
     assert config.persist_ratios(scale_may_change, fused_commit) == (expected, overrode)
 
 
+@pytest.mark.parametrize(
+    ("ranges", "pieces", "expected"),
+    [
+        ([(0, 10)], 4, [[(0, 10)]]),
+        ([(0, 300)], 2, [[(0, 128)], [(128, 172)]]),
+        ([(0, 300)], 3, [[(0, 128)], [(128, 172)]]),  # a 44-element third piece is below one block
+        ([(0, 300)], 8, [[(0, 128)], [(128, 172)]]),
+        ([(0, 1000)], 4, [[(0, 256)], [(256, 256)], [(512, 256)], [(768, 232)]]),
+        ([(5, 200), (1000, 100)], 2, [[(5, 128)], [(133, 72), (1000, 100)]]),
+        ([(5, 50), (100, 50), (200, 50), (300, 50)], 2, [[(5, 50), (100, 50), (200, 50), (300, 50)]]),
+        ([(0, 70000), (70000, 70000), (140000, 70000)], 3, [[(0, 70000)], [(70000, 70000)], [(140000, 70000)]]),
+    ])
+def test_split_ranges_evenly_cuts_on_the_block_grid(ranges, pieces, expected):
+    """Pieces are about equal, a range is cut only at multiples of the block from its own start, nothing is lost."""
+    result = reflow_utils.split_ranges_evenly(ranges, pieces, 128)
+    assert [sub for sub, _ in result] == expected
+    for sub, parents in result:
+        for (offset, size), parent in zip(sub, parents):
+            start, length = ranges[parent]
+            assert start <= offset and offset + size <= start + length and (offset - start) % 128 == 0
+    flat = [piece for sub, _ in result for piece in sub]
+    assert reflow_utils.merge_contiguous_ranges(flat) == reflow_utils.merge_contiguous_ranges(ranges)
+    assert sum(size for _, size in flat) == sum(size for _, size in ranges)
+
+
 @pytest.mark.parametrize("field", ["persist_ratio", "persist_ratio_clipped"])
 @pytest.mark.parametrize("ratio", [-0.1, 1.5, "half"])
 def test_reflow_rejects_invalid_persist_ratio(ratio, field):
@@ -3347,6 +3372,50 @@ class TestReflowDefaultPersistRatio(DistributedTest):
             assert optimizer._reflow_pacing is not None
         finally:
             engine.destroy()
+
+
+@needs_gpu_accelerator
+class TestReflowFlushFeedsEveryWorkerTeam(DistributedTest):
+    world_size = 1
+
+    def test_one_flush_becomes_one_task_per_team(self):
+        """With several worker teams and a single flush per step (one bucket, one subgroup), every team still
+        runs Ready work, and the cut changes nothing in the result."""
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=1024, nlayers=2)
+        batches = make_batches(1024, count=2)
+        expected = train_and_collect(copy.deepcopy(model), get_variant_config(False, "adam"), batches)
+        config = get_variant_config(True, "adam")
+        config["zero_optimization"]["reflow"] = {
+            "main_thread_cores": 1,
+            "bucketwise_cores_per_worker": 2,
+            "bucketwise_worker_affinity": "task",
+        }
+        used, declared, originals = set(), [], {}
+
+        def watch(engine):
+            optimizer = engine.optimizer
+            declared.extend(frozenset(mask) for mask in optimizer._bucketwise_worker_cpu_affinity_masks)
+            native = optimizer.optimizer.ds_opt_adam
+            originals["native"], originals["update"] = native, native.reflow_adam_update_params_halfgrad
+
+            def recorded(*args, **kwargs):
+                used.add(frozenset(os.sched_getaffinity(0)))
+                return originals["update"](*args, **kwargs)
+
+            native.reflow_adam_update_params_halfgrad = recorded
+
+        try:
+            actual = train_and_collect(copy.deepcopy(model), config, batches, on_initialize=watch)
+        finally:
+            if originals:
+                originals["native"].reflow_adam_update_params_halfgrad = originals["update"]
+        if len(declared) < 2:
+            pytest.skip("the rank has too few worker CPUs for two teams")
+        # 2 x 1024 x 1024 elements in one flush: at least one commit block per team.
+        assert used == set(declared), {"idle_teams": [sorted(team) for team in set(declared) - used]}
+        assert_collected_equal(expected, actual, keys=("losses", "fp32_params"))
 
 
 @pytest.mark.parametrize("persist_ratio", [0.0, 0.5])

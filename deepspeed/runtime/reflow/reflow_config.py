@@ -36,8 +36,8 @@ class ReflowConfig(DeepSpeedConfigModel):
     """Choose a CPU mask per bucketwise task, or reuse a fixed bucketwise mask on each pool thread."""
 
     bucketwise_cores_per_worker: Optional[int] = Field(None, ge=1)
-    """By default one optimizer worker uses the rank's worker CPUs. Set a limit to split
-    each NUMA-local CPU set among multiple workers."""
+    """By default one optimizer worker uses the rank's worker CPUs. Set a limit to split each NUMA-local CPU set
+    among multiple worker teams; a flush of Ready work is then cut into one task per team."""
 
     h2d_chunk_size_mib: int = Field(16, ge=1)
     """Maximum MiB per host-to-device transfer of Ready parameters."""

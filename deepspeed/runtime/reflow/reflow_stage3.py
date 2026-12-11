@@ -35,6 +35,9 @@ _DEFAULT_BUCKETWISE_SHARD_ELEMS = 50000000
 # A fused/Persist boundary sits on a writer block so neither side gets a scalar SIMD tail inside the partition;
 # a kernel then rounds exactly like one pass over the whole partition.
 _FUSED_BOUNDARY_ALIGN = 128
+# The block the fused kernel checks for finite gradients and logs as committed (kReflowCommitBlockElems). A flush cut
+# into tasks for several worker teams is cut on this grid, so the pieces log and round like one pass.
+_COMMIT_BLOCK_ELEMS = 1 << 16
 # ready_preview="adaptive": consecutive steps with discarded previews before backward stops running Ready.
 # A discarded preview costs backward about a fifth of what a missing one costs step(), so a short run of
 # clipped steps is not enough reason to stop.
@@ -2058,10 +2061,36 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if work_item["commits_state"]:
                 self._reflow_track_fused_job(work_item, rescale)
 
-        future = self._bucketwise_update_submit(self._bucketwise_chunk_update_worker, work_item)
-        if not self._bucketwise_inflight_futures or self._bucketwise_inflight_futures[-1] is not future:
-            self._bucketwise_inflight_futures.append(future)
+        for item in self._reflow_split_work(work_item):
+            future = self._bucketwise_update_submit(self._bucketwise_chunk_update_worker, item)
+            if not self._bucketwise_inflight_futures or self._bucketwise_inflight_futures[-1] is not future:
+                self._bucketwise_inflight_futures.append(future)
         return future
+
+    def _reflow_split_work(self, work_item):
+        """Cut a flush into one work item per optimizer worker team.
+
+        With several teams (``bucketwise_cores_per_worker``) a flush is one task on one team, and a backward that
+        produces fewer flushes than there are teams leaves the other teams idle. Cutting the flush on commit-block
+        boundaries gives every team a share of it; the pieces round and log exactly like one pass over the range
+        (see ``reflow_utils.split_ranges_evenly``). The single-team path, which batches on the native engine, is
+        not cut.
+        """
+        teams = len(self._bucketwise_worker_cpu_affinity_masks or ())
+        if teams <= 1:
+            return [work_item]
+        pieces = reflow_utils.split_ranges_evenly(work_item["ranges"], teams, _COMMIT_BLOCK_ELEMS)
+        if len(pieces) == 1:
+            return [work_item]
+        events, fused_from = work_item["range_events"], work_item["fused_from"]
+        items = []
+        for ranges, parents in pieces:
+            item = dict(work_item, ranges=ranges)
+            item["range_events"] = None if events is None else [events[parent] for parent in parents]
+            item["commits_state"] = fused_from is not None and any(offset + size > fused_from
+                                                                   for offset, size in ranges)
+            items.append(item)
+        return items
 
     def _bucketwise_flush_all_pending(self, use_pending_buffer, combined_scale):
         for sub_group_id in range(len(self._bucketwise_pending_ranges_by_group)):

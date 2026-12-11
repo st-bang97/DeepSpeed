@@ -514,6 +514,50 @@ def clip_range_to_valid_partition(valid_partition_element_count, dest_offset, nu
     return (int(dest_offset), int(clipped_num_elements))
 
 
+def split_ranges_evenly(ranges, pieces, align):
+    """Cut sorted, disjoint ``(offset, size)`` ranges into up to ``pieces`` lists of about equal element counts.
+
+    A range is cut only at multiples of ``align`` elements from its own start and no piece is smaller than
+    ``align`` (except for the tail a range had anyway), so every kernel of a piece sees the SIMD lanes and the
+    commit blocks where one pass over the whole range would have had them. Returns ``[(sub_ranges, parents)]``
+    with ``parents`` the index in ``ranges`` of every sub-range.
+    """
+    total = sum(size for _, size in ranges)
+    pieces = max(1, min(pieces, total // align))
+    if pieces == 1:
+        return [(list(ranges), list(range(len(ranges))))]
+    target = -(-total // pieces)
+    out, current, parents, filled = [], [], [], 0
+
+    def close():
+        nonlocal current, parents, filled
+        out.append((current, parents))
+        current, parents, filled = [], [], 0
+
+    for index, (offset, size) in enumerate(ranges):
+        done = 0
+        while done < size:
+            remaining = size - done
+            take = remaining
+            if remaining > target - filled and len(out) < pieces - 1:
+                # Cut at the aligned point nearest to the piece's target; a piece that cannot take another
+                # block without overshooting closes, an empty piece takes at least one block.
+                cut = (target - filled + align // 2) // align * align
+                if cut == 0 and current:
+                    close()
+                    continue
+                take = min(max(cut, align), remaining)
+            current.append((offset + done, take))
+            parents.append(index)
+            filled += take
+            done += take
+            if filled >= target and len(out) < pieces - 1:
+                close()
+    if current:
+        close()
+    return out
+
+
 def running_mean(previous, value):
     """The smoothed measurement the Persist budget tracks: the first observation, then the mean with the last."""
     return value if previous is None else 0.5 * (previous + value)
