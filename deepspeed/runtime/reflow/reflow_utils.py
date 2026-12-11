@@ -115,14 +115,18 @@ def gpu_pci_id(device_index):
 
 
 def resolve_gpu_numa_assignment(local_rank, local_world_size):
-    """Return (my_numa_node, num_gpus_sharing_node, my_position_on_node) from the real GPU
-    PCIe-NUMA topology, considering only the GPUs this job actually uses.
+    """Where this rank's GPU sits among the job's GPUs on this host.
+
+    Returns ``(gpu_node, gpus_on_node, position_on_node, host_ranks, host_position)``: the NUMA node of this
+    rank's GPU (from the PCIe topology), how many of the job's GPUs on this host share that node and this GPU's
+    index among them, and how many ranks the job runs on this host and this rank's index among them when they
+    are ordered by GPU node and PCI id. The first three are ``None`` when the topology cannot be read, the last
+    two when the rank count cannot be derived.
 
     Preferred path: when distributed is initialized, every participating rank exchanges
-    (host, gpu-pci-id, gpu-numa-node), so a node's cores are divided only among the job's GPUs on
-    the same host - correct for any number of physical GPUs and any CUDA_VISIBLE_DEVICES layout.
-    Fallbacks: locally-visible devices, then the whole node, then (None, ...) when the GPU node
-    cannot be read. Returns the device count from the job's ranks, never the physical GPU count.
+    (host, gpu-pci-id, gpu-numa-node), so a host's cores are divided only among the job's GPUs on that host -
+    correct for any number of physical GPUs and any CUDA_VISIBLE_DEVICES layout. Fallback: the locally visible
+    devices.
     """
     # Distributed gate: globally consistent on every rank (same dist state, same world size), so all
     # ranks take the same branch here.
@@ -152,37 +156,63 @@ def resolve_gpu_numa_assignment(local_rank, local_world_size):
         gathered = [torch.zeros_like(local_t) for _ in range(dist.get_world_size())]
         dist.all_gather(gathered, local_t)
         rows = [g.detach().cpu().tolist() for g in gathered]
+        # This host's ranks ordered by GPU node, then PCI id (the rank breaks ties): ranks whose GPUs share a
+        # node are neighbours, so a rank takes its own node's share of the host whenever the GPUs allow.
+        peers = sorted((node, pci, index) for index, (host, pci, node) in enumerate(rows) if host == host_id)
+        host_ranks = len(peers)
+        host_position = [index for _, _, index in peers].index(dist.get_rank())
         if my_node < 0 or my_pci < 0:
-            return None, None, None
+            return None, None, None, host_ranks, host_position
         # Only this host's GPUs on my NUMA node, ordered by PCI id for a stable split.
         same = sorted(pci for h, pci, node in rows if h == host_id and node == my_node and pci >= 0)
         if my_pci in same:
-            return my_node, len(same), same.index(my_pci)
-        return my_node, None, None
+            return my_node, len(same), same.index(my_pci), host_ranks, host_position
+        return my_node, None, None, host_ranks, host_position
     # Single-process (non-distributed) fallback: no collective here, so an early return is safe.
     # Derive co-location from the locally-visible job GPUs.
     try:
         if not get_accelerator().is_available():
-            return None, None, None
+            return None, None, None, None, None
         try:
             my_dev = get_accelerator().current_device()
         except Exception:
             my_dev = local_rank if local_rank is not None and local_rank >= 0 else 0
         my_node = gpu_numa_node_for_device(my_dev)
-        if my_node < 0:
-            return None, None, None
         visible = get_accelerator().device_count()
         count = local_world_size if (local_world_size and local_world_size > 0) else visible
         count = min(count, visible)
-        if count > 0 and local_rank is not None and local_rank >= 0 and local_rank < count:
+        host_ranks = host_position = None
+        if count > 0 and local_rank is not None and 0 <= local_rank < count:
             rank_to_node = {r: gpu_numa_node_for_device(r) for r in range(count)}
-            if all(node_id >= 0 for node_id in rank_to_node.values()):
+            order = sorted(range(count), key=lambda r: (rank_to_node[r], r))
+            host_ranks, host_position = count, order.index(local_rank)
+            if my_node >= 0 and all(node_id >= 0 for node_id in rank_to_node.values()):
                 co_located = sorted(r for r, node_id in rank_to_node.items() if node_id == my_node)
                 if local_rank in co_located:
-                    return my_node, len(co_located), co_located.index(local_rank)
-        return my_node, None, None
+                    return my_node, len(co_located), co_located.index(local_rank), host_ranks, host_position
+        if my_node < 0:
+            return None, None, None, host_ranks, host_position
+        return my_node, None, None, host_ranks, host_position
     except Exception:
-        return None, None, None
+        return None, None, None, None, None
+
+
+def divide_host_cores(node_cores_by_id, count, position, physical=False):
+    """The ``position``-th of ``count`` equal shares of the host's CPUs, taken node after node.
+
+    The CPUs are ordered node by node (a node's SMT siblings with it), so a share is one node, or part of
+    one, whenever the counts allow, and straddles two nodes only when they do not. Physical placement shares
+    whole cores.
+    """
+    host = [cpu for node in sorted(node_cores_by_id) for cpu in node_cores_by_id[node]]
+    if count <= 1 or not host:
+        return host
+    if physical:
+        return partition_physical_cpus(host, count, position)
+    base, remainder = divmod(len(host), count)
+    start = position * base + min(position, remainder)
+    share = host[start:start + base + (position < remainder)]
+    return share or [host[position % len(host)]]
 
 
 def physical_cpu_groups(cpus):
@@ -335,16 +365,21 @@ def _isolate_rank_cpu_sets(rank_cores, main_thread_core_type, worker_core_type, 
 def plan_cpu_core_layout(main_thread_cores,
                          main_thread_core_type="logical",
                          worker_core_type="logical",
-                         pin_main_thread=False):
-    """Automatically find NUMA-aware cores for this rank.
+                         pin_main_thread=False,
+                         bind_to_gpu_numa_node=False):
+    """Find this rank's cores and split them between its main thread and its optimizer workers.
 
     Priority:
-      1. Honor the process affinity assigned by the launcher (numactl/taskset).
-         Identical rank affinities are divided when main-thread pinning is enabled.
-      2. Otherwise bind to the NUMA node this rank's GPU is physically attached to (read from the
-         PCIe topology via sysfs/NVML), splitting that node's cores among the GPUs that share it,
-         so the CPU optimizer runs on the cores local to the GPU's memory controller.
-      3. If the GPU->NUMA topology cannot be read, fall back to a positional NUMA guess.
+      1. Honor the process affinity assigned by the launcher (``deepspeed --bind_cores_to_rank``,
+         numactl, taskset) - that is how DeepSpeed hands a rank the NUMA node of its GPU. Identical
+         rank affinities are divided when main-thread pinning is enabled.
+      2. Otherwise the job's ranks on this host divide the whole host, node by node, ordered by the
+         NUMA nodes of their GPUs: a rank gets its own node's share whenever the GPUs are spread over
+         the nodes, and no node idles when they are not. With ``bind_to_gpu_numa_node`` the rank
+         instead takes the node its GPU is attached to (read from the PCIe topology via sysfs/NVML),
+         split among the GPUs that share it, so the CPU optimizer runs on the cores local to the
+         GPU's memory controller; the other nodes stay idle.
+      3. If the GPU->NUMA topology cannot be read, fall back to a positional guess.
       4. If no NUMA topology is available at all, fall back to all physical cores.
 
     Returns (total_cpus, rank_cores, node_worker_groups, main_cores, worker_cores). The worker
@@ -369,12 +404,18 @@ def plan_cpu_core_layout(main_thread_cores,
     local_world_size = gpu_input_count()
     # Exchange topology before branching on local affinity so pinned and unpinned ranks
     # participate in the same collective. Pinned ranks can ignore the result.
-    gpu_node, gpu_n_on_node, gpu_pos = resolve_gpu_numa_assignment(local_rank, local_world_size)
+    gpu_node, gpu_n_on_node, gpu_pos, host_ranks, host_position = resolve_gpu_numa_assignment(
+        local_rank, local_world_size)
 
     rank_cores = None
     if is_pinned:
         # Already pinned (e.g. launcher numactl --cpunodebind) - honor it.
         rank_cores = affinity
+    elif node_cores_by_id and not bind_to_gpu_numa_node:
+        # The launcher left the host to the ranks: each takes an equal share of it, node by node.
+        if host_position is None:
+            host_ranks, host_position = max(1, local_world_size or 1), max(0, local_rank)
+        rank_cores = divide_host_cores(node_cores_by_id, host_ranks, host_position % host_ranks, physical)
     elif node_cores_by_id:
         # Bind to the NUMA node this rank's GPU is physically attached to (read from the PCIe
         # topology), and split that node's cores evenly among the GPUs that share it. Fall back

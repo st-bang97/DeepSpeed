@@ -49,8 +49,10 @@ A `reflow` block in `zero_optimization` turns on three cooperating behaviors:
    update runs after the gradient-clipping and non-finite gradient checks, so it can overlap the *next*
    iteration's forward.
 
-A **NUMA-aware core binding** underlies all three: worker threads are pinned to the CPU cores local
-to each GPU's NUMA node for higher CPU↔GPU bandwidth.
+A **core binding** underlies all three: a rank's optimizer workers are pinned to that rank's CPUs.
+With `deepspeed --bind_cores_to_rank` (or `bind_to_gpu_numa_node`) those are the cores local to the
+GPU's NUMA node, for higher CPU↔GPU bandwidth; ranks the launcher leaves unpinned divide the whole
+host among themselves, so no core idles when the GPUs sit on one node.
 
 ---
 
@@ -114,7 +116,7 @@ its boundary commit there instead of waiting for Persist.
 | `reflow_stage3.py` | `ReflowOptimizer_Stage3` (ZeRO-3 subclass): the bucketwise pipeline, the grad-copy / H2D streams, the split `step()`, the worker pools, and the affinity wiring. |
 | `reflow_cpu_adam.py` | `ReflowCPUAdam` (extends `DeepSpeedCPUAdam`): the half-grad / state-only / per-range Adam variants. Registers its native optimizer in a **separate** Reflow C++ registry with its own `opt_id` space, isolating it from any plain `DeepSpeedCPUAdam` in the process. |
 | `reflow_cpu_lion.py` | `ReflowCPULion` (extends `DeepSpeedCPULion`): the same half-grad / state-only / per-range variants for Lion's single-momentum update. Its own Reflow C++ registry in the `reflow_cpu_lion` extension. |
-| `reflow_utils.py` | `plan_cpu_core_layout()` — NUMA-aware affinity planning (reads each GPU's PCIe→NUMA node) — plus contiguous-range helpers for the bucketwise pipeline. Pure helpers, no optimizer state. |
+| `reflow_utils.py` | `plan_cpu_core_layout()` — affinity planning: the launcher's affinity, else the rank's share of the host node by node, or (`bind_to_gpu_numa_node`) its GPU's NUMA node read from the PCIe topology — plus contiguous-range helpers for the bucketwise pipeline. Pure helpers, no optimizer state. |
 | `csrc/adam/reflow_cpu_adam_impl.cpp`, `csrc/includes/reflow_cpu_adam.h` | The AVX CPU-Adam kernels and the `reflow_*` C++ entry points (half-grad param generation, half-grad state commit, and half-precision gradient accumulation). |
 | `csrc/lion/reflow_cpu_lion_impl.cpp`, `csrc/includes/reflow_cpu_lion.h` | The matching AVX CPU-Lion kernels and `reflow_lion_*` C++ entry points (single-momentum, sign-based update). |
 | `csrc/includes/reflow_cpu_affinity.h` | Applies each worker CPU mask to its retained OpenMP helper threads when the worker moves or the state commit widens for backward. |
@@ -153,7 +155,7 @@ to the original optimizer cannot follow the remapping and is rejected.
     // The block enables Reflow; {} runs with the defaults. Its options are NUMA / affinity tuning
     // (recommended for best throughput):
     "reflow": {
-        "enable_cpu_affinity": true,        // restrict the main process to NUMA-local cores; workers are always pinned
+        "enable_cpu_affinity": true,        // restrict the main process to the rank's cores; workers are always pinned
         "main_thread_cores": 2,             // cores reserved for the forward/backward (main) thread
         "bucketwise_cores_per_worker": null, // one optimizer worker for this rank's remaining CPUs
         "state_update_cores": 2             // optional forward limit for the background state commit
@@ -185,8 +187,10 @@ such parameters.
 
 Pick the core split for your CPU: with `C` cores visible per rank, reserve a few for the main thread
 and give the rest to the workers (e.g. on a 9-core-per-rank box, `main_thread_cores: 2` +
-`bucketwise_cores_per_worker: 7`). Launch with `deepspeed --bind_cores_to_rank` so each rank is
-pinned to the cores physically attached to its GPU.
+`bucketwise_cores_per_worker: 7`). Launch with `deepspeed --bind_cores_to_rank` to pin each rank to
+the cores physically attached to its GPU; Reflow keeps a launcher's affinity. Ranks left unpinned
+divide the whole host among themselves, node by node and in the order of their GPUs' NUMA nodes; set
+`bind_to_gpu_numa_node: true` to keep an unpinned rank on its GPU's node instead.
 
 By default, counts refer to logical CPUs in the rank's affinity mask. The initializing thread is pinned
 to `main_thread_cores` CPU IDs and workers use the remaining IDs; SMT siblings may still be shared.
@@ -197,6 +201,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 |---|---|---|
 | `main_thread_core_type` | `"logical"` | `"physical"` counts physical cores and reserves all their available SMT siblings. |
 | `pin_main_thread` | `true` | Pins the initializing thread to the reserved main CPUs; `engine.destroy()` restores its original affinity. |
+| `bind_to_gpu_numa_node` | `false` | The CPUs of a rank the launcher left unpinned. `false` takes an equal share of the whole host, node by node, in the order of the ranks' GPU nodes; `true` takes the NUMA node of its own GPU (from the PCIe topology), shared with the other GPUs on it. A launcher affinity (`--bind_cores_to_rank`, numactl, taskset) is kept either way. |
 | `worker_core_type` | `"logical"` | `"physical"` uses one logical CPU per remaining physical core. |
 | `bucketwise_cores_per_worker` | `null` | One optimizer worker uses the rank's worker CPUs by default. A positive limit splits each NUMA-local CPU set into teams of at most that size, and every flush of Ready work is cut into one task per team (on commit-block boundaries, so the results do not change), so a backward with few flushes still keeps every team busy. |
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |

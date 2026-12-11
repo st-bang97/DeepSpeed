@@ -732,6 +732,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
   "reflow": {
     "num_threads": null,
     "enable_cpu_affinity": false,
+    "bind_to_gpu_numa_node": false,
     "main_thread_cores": 3,
     "main_thread_core_type": "logical",
     "pin_main_thread": true,
@@ -756,7 +757,13 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| Restrict the main process to the rank's NUMA-local CPU slice. Optimizer workers are pinned regardless of this setting. Use `pin_main_thread` to restrict the initializing thread to the reserved main CPUs. | `false` |
+| Restrict the main process to the rank's CPU slice. Optimizer workers are pinned regardless of this setting. Use `pin_main_thread` to restrict the initializing thread to the reserved main CPUs. | `false` |
+
+***bind_to_gpu_numa_node***: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| The CPUs of a rank the launcher left unpinned. `false`: the local ranks divide the whole host, node by node, ordered by their GPUs' NUMA nodes, so every core is used even when the GPUs sit on one node. `true`: the rank takes the NUMA node of its own GPU, read from the PCIe topology, shared with the other GPUs on it. An affinity set by the launcher (`--bind_cores_to_rank`, numactl, taskset) is kept either way. | `false` |
 
 ***main_thread_cores***: [integer]
 

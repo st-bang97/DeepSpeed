@@ -59,6 +59,7 @@ def test_reflow_block_configures_the_optimizer():
     with pytest.raises(ValueError, match="state_update_cores"):
         DeepSpeedConfig(minimal_reflow_config({"state_update_cores": 0}))
     assert config.zero_config.reflow.bucketwise_cores_per_worker is None
+    assert config.zero_config.reflow.bind_to_gpu_numa_node is False
     assert config.zero_config.reflow.h2d_chunk_size_mib == 16
     assert config.zero_config.reflow.bucketwise_worker_affinity == "thread"
     assert config.zero_config.reflow.pin_main_thread is True
@@ -116,6 +117,50 @@ def test_reflow_persist_ratios_follow_the_scale_and_the_optimizer(reflow, scale_
     """An unset share keeps two passes when the scale can change; a set share stays; Lion keeps every element."""
     config = DeepSpeedConfig(minimal_reflow_config(reflow)).zero_config.reflow
     assert config.persist_ratios(scale_may_change, fused_commit) == (expected, overrode)
+
+
+def test_divide_host_cores_shares_the_host_node_by_node():
+    nodes = {0: list(range(0, 4)) + list(range(8, 12)), 1: list(range(4, 8)) + list(range(12, 16))}
+    assert reflow_utils.divide_host_cores(nodes, 1, 0) == nodes[0] + nodes[1]
+    assert [reflow_utils.divide_host_cores(nodes, 2, rank) for rank in range(2)] == [nodes[0], nodes[1]]
+    quarters = [reflow_utils.divide_host_cores(nodes, 4, rank) for rank in range(4)]
+    assert quarters == [[0, 1, 2, 3], [8, 9, 10, 11], [4, 5, 6, 7], [12, 13, 14, 15]]
+    thirds = [reflow_utils.divide_host_cores(nodes, 3, rank) for rank in range(3)]
+    assert [len(share) for share in thirds] == [6, 5, 5]
+    assert sorted(cpu for share in thirds for cpu in share) == list(range(16))
+
+
+def test_plan_cpu_core_layout_divides_the_host_unless_bound_to_the_gpu_node(monkeypatch):
+    """Two GPUs on NUMA node 1 of a two-node host and unpinned ranks: by default the ranks share the whole host
+    node by node; bound to the GPU node they share node 1 and leave node 0 idle."""
+    nodes = {0: list(range(0, 4)) + list(range(8, 12)), 1: list(range(4, 8)) + list(range(12, 16))}
+    monkeypatch.setattr(reflow_utils, "numa_cores_by_id", lambda: nodes)
+    monkeypatch.setattr(reflow_utils, "gpu_input_count", lambda: 2)
+    monkeypatch.setattr(reflow_utils, "_isolate_rank_cpu_sets", lambda cores, *args: sorted(cores))
+
+    class Unpinned:
+
+        def cpu_affinity(self):
+            return list(range(16))
+
+    monkeypatch.setattr(reflow_utils.psutil, "Process", lambda: Unpinned())
+
+    def layouts(bind):
+        plans = []
+        for rank in range(2):
+            monkeypatch.setenv("LOCAL_RANK", str(rank))
+            monkeypatch.setattr(reflow_utils,
+                                "resolve_gpu_numa_assignment",
+                                lambda *_, rank=rank: (1, 2, rank, 2, rank))
+            _, rank_cores, groups, _, _ = reflow_utils.plan_cpu_core_layout(1, bind_to_gpu_numa_node=bind)
+            plans.append((set(rank_cores), groups))
+        return plans
+
+    shared = layouts(False)
+    assert [cores for cores, _ in shared] == [set(nodes[0]), set(nodes[1])]
+    assert all(len(groups) == 1 for _, groups in shared)
+    local = layouts(True)
+    assert [cores for cores, _ in local] == [set(nodes[1][:4]), set(nodes[1][4:])]
 
 
 @pytest.mark.parametrize(

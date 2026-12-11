@@ -212,12 +212,14 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
         main_thread_cores = self.main_thread_cores
         enable_cpu_affinity = self.enable_cpu_affinity
-        # Automatically find NUMA-local cores for this rank, then split them into a main-thread set
-        # and per-NUMA-node optimizer-worker groups (so workers never straddle a NUMA boundary).
+        # Find this rank's cores (the launcher's affinity, else its share of the host or its GPU's NUMA node),
+        # then split them into a main-thread set and per-NUMA-node optimizer-worker groups (so workers never
+        # straddle a NUMA boundary).
         total_cpus, available_cores, node_worker_groups, main_cores, worker_cores = \
             reflow_utils.plan_cpu_core_layout(main_thread_cores, self._reflow_config.main_thread_core_type,
                                              self._reflow_config.worker_core_type,
-                                             self._reflow_config.pin_main_thread)
+                                             self._reflow_config.pin_main_thread,
+                                             self._reflow_config.bind_to_gpu_numa_node)
         self._worker_node_groups = node_worker_groups
 
         self._worker_cpu_affinity_mask = set(worker_cores)

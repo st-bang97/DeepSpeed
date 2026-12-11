@@ -16,7 +16,14 @@ class ReflowConfig(DeepSpeedConfigModel):
     """Threads for the CPU optimizer update. ``None`` uses every core available to the rank."""
 
     enable_cpu_affinity: bool = False
-    """Restrict the main process to its NUMA-local cores. Optimizer workers are always pinned."""
+    """Restrict the main process to the rank's cores. Optimizer workers are always pinned."""
+
+    bind_to_gpu_numa_node: bool = False
+    """The CPUs of a rank the launcher left unpinned. ``False``: the local ranks divide the whole host, node by
+    node, ordered by their GPUs' NUMA nodes, so every core is used even when the GPUs sit on one node. ``True``:
+    the rank takes the NUMA node of its own GPU (read from the PCIe topology), shared with the other GPUs on it,
+    and the other nodes idle. An affinity set by the launcher (``deepspeed --bind_cores_to_rank``, numactl,
+    taskset) is kept either way; that is how DeepSpeed hands a rank its NUMA node."""
 
     main_thread_cores: int = Field(3, ge=1)
     """Cores reserved for the main thread; the rest go to the optimizer workers.
