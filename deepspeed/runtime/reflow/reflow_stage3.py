@@ -69,11 +69,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
     """
 
     def __init__(self, module, init_optimizer, param_names, timers, ds_config, reflow_config, **kwargs):
-        # zero.Init models bypass the engine's parameter cast, so validate their actual dtype too.
-        if any(param.is_floating_point() and param.dtype not in (torch.float16, torch.bfloat16)
-               for param in module.parameters()):
-            raise ValueError("Reflow requires FP16 or BF16 model parameters; FP32 model parameters "
-                             "are not supported.")
+        # zero.Init models bypass the engine's parameter cast, so validate their actual dtypes too. The gradient
+        # slots and the Ready output have the model dtype, so every parameter has to share it.
+        dtypes = {param.dtype for param in module.parameters() if param.is_floating_point()}
+        if len(dtypes) > 1 or not dtypes <= {torch.float16, torch.bfloat16, torch.float32}:
+            raise ValueError("Reflow requires FP16, BF16 or FP32 model parameters of one dtype; got "
+                             f"{sorted(str(dtype) for dtype in dtypes)}.")
         self._reflow_config = reflow_config
         # The shares Persist keeps in (the backward window, the final pass of a clipped or rescaled step) and
         # their searches; decided in _reflow_setup_persist_budget once the parent constructor has resolved

@@ -334,17 +334,6 @@ def test_rejects_muon_config():
 @pytest.mark.parametrize("precision_config, error", [
     ({
         "bf16": {
-            "enabled": False
-        }
-    }, "requires FP16 or BF16 model parameters"),
-    ({
-        "torch_autocast": {
-            "enabled": True,
-            "dtype": "bfloat16"
-        }
-    }, "requires FP16 or BF16 model parameters"),
-    ({
-        "bf16": {
             "enabled": True,
             "bf16_master_weights_and_grads": True
         }
@@ -369,7 +358,8 @@ def test_rejects_unsupported_precision(precision_config, error):
         DeepSpeedConfig(config)
 
 
-@pytest.mark.parametrize("model_dtype, grad_dtype", [("bf16", "fp32"), ("bf16", "fp16"), ("fp16", "fp32")])
+@pytest.mark.parametrize("model_dtype, grad_dtype", [("bf16", "fp32"), ("bf16", "fp16"), ("fp16", "fp32"),
+                                                     ("fp32", "bf16")])
 def test_rejects_mismatched_gradient_accumulation_dtype(model_dtype, grad_dtype):
     config = minimal_reflow_config()
     config["bf16"]["enabled"] = model_dtype == "bf16"
@@ -386,17 +376,20 @@ def test_rejects_mismatched_gradient_accumulation_dtype(model_dtype, grad_dtype)
     assert DeepSpeedConfig(config).grad_accum_dtype == grad_dtype
 
 
-@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+@pytest.mark.parametrize("precision", ["fp16", "bf16", "fp32", "autocast"])
 @pytest.mark.parametrize("device", ["cpu", "nvme"])
-def test_accepts_half_precision_and_supported_optimizer_offload(precision, device):
-    # FP32 masters/states must not accidentally exclude FP16 compute or NVMe state swapping.
+def test_accepts_every_model_dtype_and_supported_optimizer_offload(precision, device):
+    # FP32 masters/states must not exclude FP16, BF16 or FP32 compute, autocast, or NVMe state swapping.
     config = minimal_reflow_config(offload_optimizer={"device": device})
     config["bf16"] = {"enabled": precision == "bf16"}
     config["fp16"] = {"enabled": precision == "fp16"}
+    if precision == "autocast":
+        config["torch_autocast"] = {"enabled": True, "dtype": "bfloat16"}
     parsed = DeepSpeedConfig(config)
     assert parsed.zero_config.offload_optimizer.device == device
-    precision_config = parsed.float16_config if precision == "fp16" else parsed.bfloat16_config
-    assert precision_config.enabled
+    assert parsed.float16_config.enabled == (precision == "fp16")
+    assert parsed.bfloat16_config.enabled == (precision == "bf16")
+    assert parsed.torch_autocast_enabled == (precision == "autocast")
 
 
 def test_precision_restrictions_do_not_apply_without_reflow():
@@ -819,6 +812,47 @@ class TestReflowMultipleOptimizerGroupsMatchZeroOffload(DistributedTest):
             assert torch.equal(got, want), f"loss differs at step {step}: {got} vs {want}"
         for index, (want, got) in enumerate(zip(expected["fp32_params"], actual["fp32_params"])):
             assert torch.equal(got, want), f"fp32 param {index} differs"
+
+
+@pytest.mark.parametrize("case", ["plain", "clipping", "fused", "accumulation", "autocast", "lion"])
+@needs_gpu_accelerator
+class TestReflowFP32ModelMatchesZeroOffload(DistributedTest):
+    world_size = [1, 2]
+
+    def test_matches_zero_offload(self, case):
+        """FP32 parameters: the gradients reach the CPU in FP32 and the Ready output is FP32, through the same
+        kernels. Plain, clipped (the final pass), fused commits, gradient accumulation, torch_autocast and Lion."""
+        skip_if_reflow_training_unsupported("lion" if case == "lion" else "adam")
+        hidden_dim = 64
+        torch.manual_seed(1234)
+        initial_model = SimpleModel(hidden_dim=hidden_dim, nlayers=2)
+        steps = 8 if case == "accumulation" else 4
+        batches = make_batches(hidden_dim, count=steps, dtype=torch.float32)
+
+        def run(reflow):
+            model = copy.deepcopy(initial_model)
+            config = get_variant_config(reflow, "lion" if case == "lion" else "adam")
+            config["bf16"] = {"enabled": False}
+            if case == "clipping":
+                config["gradient_clipping"] = 0.05
+            elif case == "accumulation":
+                config["gradient_accumulation_steps"] = 2
+            elif case == "autocast":
+                config["torch_autocast"] = {"enabled": True, "dtype": "bfloat16"}
+            if reflow and case == "fused":
+                config["zero_optimization"]["reflow"]["persist_ratio"] = 0.5
+            state_keys = ("exp_avg", ) if case == "lion" else FUSED_STATE_KEYS
+            return train_and_collect(model, config, batches, state_keys=state_keys)
+
+        expected = run(reflow=False)
+        actual = run(reflow=True)
+        expected_cpu_optimizer = ReflowCPULion if case == "lion" else ReflowCPUAdam
+        assert issubclass(actual["cpu_optimizer"], expected_cpu_optimizer)
+        assert all(param.dtype == torch.float32 for param in actual["fp32_params"])
+        if case == "fused":
+            assert any(start is not None for start in actual["optimizer"]._reflow_fused_from)
+        keys = ("losses", "fp32_params", "exp_avg") if case == "lion" else None
+        assert_collected_equal(expected, actual, keys=keys)
 
 
 @pytest.mark.parametrize("gradient_clipping, persist_ratio", [(0.0, 1.0), (0.0, 0.5), (1.0, 1.0)])
@@ -1601,17 +1635,23 @@ class TestReflowPrecisionValidation(DistributedTest):
         finally:
             engine.destroy()
 
-    @pytest.mark.parametrize("dtype", [torch.float32])
-    @pytest.mark.parametrize("fp16_supported", [False, True])
-    def test_rejects_zero_init_model_with_unsupported_dtype(self, dtype, fp16_supported):
-        # zero.Init bypasses the engine's model cast, so its actual parameters must still be half precision.
+    def test_initializes_fp32_zero_init_model(self):
+        # zero.Init bypasses the engine's model cast; FP32 parameters take the FP32-gradient kernels.
+        if not deepspeed.ops.__compatible_ops__.get(ReflowCPUAdamBuilder.NAME, False):
+            pytest.skip("the ReFlow CPU Adam builder is not supported on this accelerator")
         config = get_variant_config(reflow=True, variant="offload_param")
-        with patch.object(get_accelerator(), "is_fp16_supported", return_value=fp16_supported):
-            with deepspeed.zero.Init(config_dict_or_path=config, dtype=dtype):
-                model = SimpleModel(hidden_dim=16, nlayers=2)
-        assert all(param.dtype == dtype for param in model.parameters())
-        with pytest.raises(ValueError, match="requires FP16 or BF16 model parameters"):
-            deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        config["bf16"] = {"enabled": False}
+        with deepspeed.zero.Init(config_dict_or_path=config, dtype=torch.float32):
+            model = SimpleModel(hidden_dim=16, nlayers=2)
+        engine, optimizer, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        try:
+            assert all(param.dtype == torch.float32 for param in engine.module.parameters())
+            assert isinstance(optimizer.optimizer, ReflowCPUAdam)
+            inputs, labels = make_batches(16, count=1, dtype=torch.float32)[0]
+            engine.backward(engine(inputs, labels))
+            engine.step()
+        finally:
+            engine.destroy()
 
 
 @needs_gpu_accelerator
@@ -1627,7 +1667,7 @@ class TestReflowUnsupportedGradientAccess(DistributedTest):
             config["bf16"] = {"enabled": False}
             config["fp16"] = {"enabled": True, "loss_scale": 128}
         config["data_types"] = {"keep_in_fp32_modules": ["linears.0"]}
-        with pytest.raises(ValueError, match="requires FP16 or BF16 model parameters"):
+        with pytest.raises(ValueError, match="model parameters of one dtype"):
             deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
 
 

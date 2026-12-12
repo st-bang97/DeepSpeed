@@ -715,12 +715,16 @@ class DeepSpeedConfig(object):
             raise ValueError("Reflow does not support the Muon optimizer yet; remove the 'reflow' block from "
                              "zero_optimization to use Muon with ZeRO-Offload")
         if reflow_enabled:
-            if not (self.bfloat16_config.enabled or self.float16_config.enabled) or self.torch_autocast_enabled:
-                raise ValueError("Reflow requires FP16 or BF16 model parameters; enable 'fp16.enabled' "
-                                 "or 'bf16.enabled'. FP32 model parameters and torch_autocast are not supported.")
-            model_dtype = torch.bfloat16 if self.bfloat16_config.enabled else torch.float16
+            # Reflow's kernels read the gradients in the model dtype: FP16, BF16 or FP32 (torch_autocast included).
+            if self.bfloat16_config.enabled:
+                model_dtype = torch.bfloat16
+            elif self.float16_config.enabled:
+                model_dtype = torch.float16
+            else:
+                model_dtype = torch.float32
             if self.grad_accum_dtype is not None and DtypeEnum(self.grad_accum_dtype).value != model_dtype:
-                raise ValueError("Reflow requires data_types.grad_accum_dtype to match the FP16 or BF16 model dtype.")
+                raise ValueError("Reflow requires data_types.grad_accum_dtype to match the model dtype "
+                                 f"({model_dtype}).")
             if (self.float16_config.fp16_master_weights_and_grads or self.bfloat16_config.bf16_master_weights_and_grads
                     or self.bfloat16_config.bf16_optimizer_states):
                 raise ValueError("Reflow requires FP32 master weights and optimizer states; "

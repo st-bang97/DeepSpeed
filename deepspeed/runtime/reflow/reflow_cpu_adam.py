@@ -61,6 +61,9 @@ class ReflowCPUAdam(DeepSpeedCPUAdam):
         if not fp32_optimizer_states:
             raise ValueError("ReflowCPUAdam requires FP32 optimizer states; fp32_optimizer_states=False "
                              "is not supported.")
+        if amsgrad:
+            # The kernels take Adam's step; a client Adam(amsgrad=True) must not train silently without it.
+            raise ValueError("ReflowCPUAdam does not support AMSGrad.")
         # Initialize torch.optim.Optimizer directly (rather than via DeepSpeedCPUAdam.__init__)
         # and register a Reflow C++ optimizer in its own registry. This avoids registering a
         # standard cpu_adam optimizer instance and keeps the native state isolated.

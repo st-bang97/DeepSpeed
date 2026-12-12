@@ -16,9 +16,10 @@ config or passed by the client (Adagrad, Lamb, OneBit, ...), is rejected at `dee
 config `torch_adam: true` or a client PyTorch `Adam`/`AdamW` is remapped to `ReflowCPUAdam`, so it trains
 with DeepSpeed's CPU Adam arithmetic rather than PyTorch's.
 
-**Precision support:** FP16/BF16 model parameters and gradients with FP32 master weights and optimizer
-states. FP32 model parameters, `torch_autocast`, low-precision master weights/states, and
-`fp32_optimizer_states=False` are rejected at initialization. Use `engine.step()` after
+**Precision support:** FP16, BF16 or FP32 model parameters and gradients (one dtype for the whole model;
+`torch_autocast` runs on FP32 parameters) with FP32 master weights and optimizer states. The kernels read
+the gradients in the model dtype and write the new weights in it. Low-precision master weights/states,
+`fp32_optimizer_states=False` and AMSGrad are rejected at initialization. Use `engine.step()` after
 `deepspeed.initialize()`; direct `ReflowCPUAdam.step()` and `ReflowCPULion.step()` calls are rejected.
 
 This directory is the implementation. A fine-tuning example is planned for
