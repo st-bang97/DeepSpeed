@@ -518,6 +518,9 @@ def assert_collected_close(expected, actual, tolerances):
             torch.testing.assert_close(got, want, rtol=rtol, atol=atol, msg=lambda m: f"{key}[{index}]: {m}")
 
 
+FUSED_STATE_KEYS = ("exp_avg", "exp_avg_sq")
+
+
 def master_and_moments(params):
     """The FP32 master, exp_avg and exp_avg_sq of every parameter, as full tensors."""
     return ([safe_get_full_fp32_param(p).clone()
@@ -667,7 +670,16 @@ def get_variant_config(reflow, variant):
     return config
 
 
-def train_and_collect(model, config, batches, client_optimizer=None, on_initialize=None, state_keys=()):
+def train_and_collect(model,
+                      config,
+                      batches,
+                      client_optimizer=None,
+                      on_initialize=None,
+                      state_keys=(),
+                      before_step=None):
+    """Train ``model`` on ``batches``; collect the losses, the FP32 master and the optimizer state under ``state_keys``.
+    ``on_initialize(engine)`` runs after initialize, ``before_step(engine, step)`` between a step's backward and its
+    step()."""
     engine, _, _, _ = deepspeed.initialize(model=model,
                                            model_parameters=model.parameters(),
                                            optimizer=client_optimizer,
@@ -676,9 +688,11 @@ def train_and_collect(model, config, batches, client_optimizer=None, on_initiali
         if on_initialize is not None:
             on_initialize(engine)
         losses = []
-        for inputs, labels in batches:
+        for step, (inputs, labels) in enumerate(batches):
             loss = engine(inputs, labels)
             engine.backward(loss)
+            if before_step is not None:
+                before_step(engine, step)
             engine.step()
             losses.append(loss.detach().clone())
         result = {
@@ -827,6 +841,66 @@ class TestReflowMultipleOptimizerGroupsMatchZeroOffload(DistributedTest):
             assert torch.equal(got, want), f"fp32 param {index} differs"
 
 
+def apply_case(config, case, reflow):
+    """One training variant of the *MatchesZeroOffload tests, applied to a ZeRO-Offload or a Reflow config."""
+    if case == "clipping":
+        config["gradient_clipping"] = 0.05
+    elif case == "accumulation":
+        config["gradient_accumulation_steps"] = 2
+    elif case == "autocast":
+        config["torch_autocast"] = {"enabled": True, "dtype": "bfloat16"}
+    elif case == "fp16":
+        config["bf16"] = {"enabled": False}
+        config["fp16"] = {"enabled": True, "loss_scale": 0.5}
+    elif case == "fp32":
+        config["bf16"] = {"enabled": False}
+    elif case == "bf16_master":
+        config["bf16"]["bf16_master_weights_and_grads"] = True
+    elif case == "groups":
+        # Two parameter groups with their own hyperparameters, from a client optimizer.
+        del config["optimizer"]
+    elif case == "fused" and reflow:
+        config["zero_optimization"]["reflow"]["persist_ratio"] = 0.5
+    return config
+
+
+def two_group_cpu_adam(model):
+    """A client DeepSpeedCPUAdam over two parameter groups with their own learning rate and weight decay."""
+    params = list(model.parameters())
+    return DeepSpeedCPUAdam([{
+        "params": params[:3],
+        "lr": 1e-3,
+        "weight_decay": 0.1
+    }, {
+        "params": params[3:],
+        "lr": 0.1,
+        "weight_decay": 0.0
+    }],
+                            adamw_mode=True)
+
+
+def compare_with_zero_offload(initial_model,
+                              batches,
+                              make_config,
+                              make_client_optimizer=None,
+                              state_keys=FUSED_STATE_KEYS,
+                              **kwargs):
+    """Train copies of ``initial_model`` on ``batches`` through ZeRO-Offload and through Reflow, configured by
+    ``make_config(reflow)``; returns (expected, actual) as train_and_collect collects them."""
+    results = []
+    for reflow in (False, True):
+        model = copy.deepcopy(initial_model)
+        client_optimizer = make_client_optimizer(model) if make_client_optimizer is not None else None
+        results.append(
+            train_and_collect(model,
+                              make_config(reflow),
+                              batches,
+                              client_optimizer=client_optimizer,
+                              state_keys=state_keys,
+                              **kwargs))
+    return results
+
+
 @pytest.mark.parametrize("case", ["plain", "clipping", "fused", "accumulation", "autocast", "lion"])
 @needs_gpu_accelerator
 class TestReflowFP32ModelMatchesZeroOffload(DistributedTest):
@@ -835,30 +909,21 @@ class TestReflowFP32ModelMatchesZeroOffload(DistributedTest):
     def test_matches_zero_offload(self, case):
         """FP32 parameters: the gradients reach the CPU in FP32 and the Ready output is FP32, through the same
         kernels. Plain, clipped (the final pass), fused commits, gradient accumulation, torch_autocast and Lion."""
-        skip_if_reflow_training_unsupported("lion" if case == "lion" else "adam")
+        optimizer_kind = "lion" if case == "lion" else "adam"
+        skip_if_reflow_training_unsupported(optimizer_kind)
         hidden_dim = 64
         torch.manual_seed(1234)
         initial_model = SimpleModel(hidden_dim=hidden_dim, nlayers=2)
-        steps = 8 if case == "accumulation" else 4
-        batches = make_batches(hidden_dim, count=steps, dtype=torch.float32)
+        batches = make_batches(hidden_dim, count=8 if case == "accumulation" else 4, dtype=torch.float32)
 
-        def run(reflow):
-            model = copy.deepcopy(initial_model)
-            config = get_variant_config(reflow, "lion" if case == "lion" else "adam")
-            config["bf16"] = {"enabled": False}
-            if case == "clipping":
-                config["gradient_clipping"] = 0.05
-            elif case == "accumulation":
-                config["gradient_accumulation_steps"] = 2
-            elif case == "autocast":
-                config["torch_autocast"] = {"enabled": True, "dtype": "bfloat16"}
-            if reflow and case == "fused":
-                config["zero_optimization"]["reflow"]["persist_ratio"] = 0.5
-            state_keys = ("exp_avg", ) if case == "lion" else FUSED_STATE_KEYS
-            return train_and_collect(model, config, batches, state_keys=state_keys)
+        def make_config(reflow):
+            config = apply_case(get_variant_config(reflow, optimizer_kind), "fp32", reflow)
+            return apply_case(config, case, reflow)
 
-        expected = run(reflow=False)
-        actual = run(reflow=True)
+        expected, actual = compare_with_zero_offload(initial_model,
+                                                     batches,
+                                                     make_config,
+                                                     state_keys=("exp_avg", ) if case == "lion" else FUSED_STATE_KEYS)
         expected_cpu_optimizer = ReflowCPULion if case == "lion" else ReflowCPUAdam
         assert issubclass(actual["cpu_optimizer"], expected_cpu_optimizer)
         assert all(param.dtype == torch.float32 for param in actual["fp32_params"])
@@ -887,8 +952,7 @@ class TestReflowLowPrecisionMasterMatchesZeroOffload(DistributedTest):
         dtype = torch.float16 if case == "fp16_master" else torch.bfloat16
         batches = make_batches(hidden_dim, count=4, dtype=dtype)
 
-        def run(reflow):
-            model = copy.deepcopy(initial_model)
+        def make_config(reflow):
             config = get_variant_config(reflow, "adam")
             if case == "fp16_master":
                 config["bf16"] = {"enabled": False}
@@ -901,10 +965,9 @@ class TestReflowLowPrecisionMasterMatchesZeroOffload(DistributedTest):
                 }
             if case == "bf16_master_clipping":
                 config["gradient_clipping"] = 0.05
-            return train_and_collect(model, config, batches, state_keys=FUSED_STATE_KEYS)
+            return config
 
-        expected = run(reflow=False)
-        actual = run(reflow=True)
+        expected, actual = compare_with_zero_offload(initial_model, batches, make_config)
         assert issubclass(actual["cpu_optimizer"], ReflowCPUAdam)
         assert all(param.dtype == dtype for param in actual["fp32_params"])
         # The hp-param API gathers the moments in the master dtype; the CPU optimizer keeps them as configured.
@@ -924,29 +987,13 @@ class TestReflowLowPrecisionMasterMatchesZeroOffload(DistributedTest):
 
 
 def get_partial_offload_config(reflow, ratio, case="plain"):
-    """offload_optimizer.ratio below 1 over several sub-groups: hidden 64 and nlayers 4 split at sub_group_size 2000
-    into five sub-groups on one rank as on two, of which the lowest int((1 - ratio) * 5) stay on the device."""
+    """offload_optimizer.ratio over several sub-groups: hidden 64 and nlayers 4 split at sub_group_size 2000 into
+    five sub-groups on one rank as on two, of which the lowest int((1 - ratio) * 5) stay on the device."""
     config = get_variant_config(reflow, "adam")
     config["optimizer"]["params"]["lr"] = 0.1
     config["zero_optimization"]["sub_group_size"] = 2000
     config["zero_optimization"]["offload_optimizer"]["ratio"] = ratio
-    if case == "clipping":
-        config["gradient_clipping"] = 0.05
-    elif case == "accumulation":
-        config["gradient_accumulation_steps"] = 2
-    elif case == "fp16":
-        config["bf16"] = {"enabled": False}
-        config["fp16"] = {"enabled": True, "loss_scale": 0.5}
-    elif case == "fp32":
-        config["bf16"] = {"enabled": False}
-    elif case == "bf16_master":
-        config["bf16"]["bf16_master_weights_and_grads"] = True
-    elif case == "groups":
-        # Two parameter groups with their own hyperparameters, from a client optimizer.
-        del config["optimizer"]
-    if reflow and case == "fused":
-        config["zero_optimization"]["reflow"]["persist_ratio"] = 0.5
-    return config
+    return apply_case(config, case, reflow)
 
 
 PARTIAL_OFFLOAD_CASES = [(0.5, "plain"), (0.5, "clipping"), (0.5, "accumulation"), (0.5, "fused"), (0.25, "fused"),
@@ -972,30 +1019,11 @@ class TestReflowPartialOffloadMatchesZeroOffload(DistributedTest):
         initial_model = SimpleModel(hidden_dim=hidden_dim, nlayers=4)
         dtype = {"fp16": torch.float16, "fp32": torch.float32}.get(case, torch.bfloat16)
         batches = make_batches(hidden_dim, count=8 if case == "accumulation" else 4, dtype=dtype)
-
-        def run(reflow):
-            model = copy.deepcopy(initial_model)
-            client_optimizer = None
-            if case == "groups":
-                params = list(model.parameters())
-                client_optimizer = DeepSpeedCPUAdam([{
-                    "params": params[:3],
-                    "lr": 1e-3,
-                    "weight_decay": 0.1
-                }, {
-                    "params": params[3:],
-                    "lr": 0.1,
-                    "weight_decay": 0.0
-                }],
-                                                    adamw_mode=True)
-            return train_and_collect(model,
-                                     get_partial_offload_config(reflow, ratio, case),
-                                     batches,
-                                     client_optimizer=client_optimizer,
-                                     state_keys=FUSED_STATE_KEYS)
-
-        expected = run(reflow=False)
-        actual = run(reflow=True)
+        expected, actual = compare_with_zero_offload(
+            initial_model,
+            batches,
+            lambda reflow: get_partial_offload_config(reflow, ratio, case),
+            make_client_optimizer=two_group_cpu_adam if case == "groups" else None)
         assert issubclass(actual["cpu_optimizer"], ReflowCPUAdam)
         optimizer = actual["optimizer"]
         num_sub_groups = len(optimizer.fp16_groups)
@@ -1019,128 +1047,24 @@ class TestReflowPartialOffloadMatchesZeroOffload(DistributedTest):
         assert_collected_equal(expected, actual)
 
 
-@pytest.mark.parametrize("load_ratio", [0.5, 1.0, 0.0])
-@needs_gpu_accelerator
-class TestReflowPartialOffloadCheckpoint(DistributedTest):
-    world_size = [1, 2]
-    non_daemonic_procs = True
-
-    def test_resume_with_the_same_or_another_ratio(self, tmpdir, load_ratio):
-        """A checkpoint of a partial-offload run holds the state of the device sub-groups with the rest, so a run
-        with any ratio loads it; the same ratio continues bit for bit."""
-        skip_if_reflow_training_unsupported()
-        hidden_dim = 64
-        torch.manual_seed(1234)
-        batches = make_batches(hidden_dim, count=3)
-        save_dir = str(tmpdir / "partial")
-
-        def initialize(ratio):
-            torch.manual_seed(1234)
-            model = SimpleModel(hidden_dim=hidden_dim, nlayers=4)
-            config = get_partial_offload_config(True, ratio, "clipping")
-            engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
-            return engine
-
-        def snapshot(engine):
-            tensors = [safe_get_full_fp32_param(param).clone() for param in engine.module.parameters()]
-            for key in FUSED_STATE_KEYS:
-                tensors += [safe_get_full_optimizer_state(param, key).clone() for param in engine.module.parameters()]
-            return tensors
-
-        def continue_training(engine):
-            snapshots = []
-            for inputs, labels in batches[1:]:
-                loss = engine(inputs, labels)
-                engine.backward(loss)
-                engine.step()
-                snapshots.append(snapshot(engine) + [loss.detach().clone()])
-            return snapshots
-
-        engine = initialize(0.5)
-        try:
-            inputs, labels = batches[0]
-            engine.backward(engine(inputs, labels))
-            engine.step()
-            assert engine.save_checkpoint(save_dir, tag="first")
-            saved = snapshot(engine)
-            expected = continue_training(engine)
-        finally:
-            engine.destroy()
-
-        engine = initialize(load_ratio)
-        try:
-            loaded_path, _ = engine.load_checkpoint(save_dir, tag="first")
-            assert loaded_path is not None
-            # Every sub-group's master and moments are back, wherever its optimizer keeps them now.
-            for want, got in zip(saved, snapshot(engine)):
-                assert torch.equal(want, got)
-            actual = continue_training(engine)
-        finally:
-            engine.destroy()
-        for expected_step, actual_step in zip(expected, actual):
-            for want, got in zip(expected_step, actual_step):
-                if load_ratio == 0.5:
-                    assert torch.equal(want, got)
-                else:
-                    # The sub-groups that changed optimizer continue with the other optimizer's rounding.
-                    assert torch.isfinite(got).all()
-
-
-@needs_gpu_accelerator
-class TestReflowPartialOffloadMaximize(DistributedTest):
-    world_size = 1
-
-    def test_device_sub_groups_follow_maximize(self):
-        """The torch Adam of the device sub-groups takes maximize from the parameter group, as the CPU kernels do:
-        maximizing the loss matches ZeRO-Offload minimizing its negative at the same ratio."""
-        skip_if_reflow_training_unsupported()
-        torch.manual_seed(1234)
-        initial = SimpleModel(hidden_dim=64, nlayers=4)
-        batches = make_batches(64, count=4)
-        results = []
-        for reflow in (False, True):
-            model = copy.deepcopy(initial)
-            config = get_partial_offload_config(reflow, 0.5, "groups")
-            config["zero_force_ds_cpu_optimizer"] = False
-            if reflow:
-                optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0.1, maximize=True)
-            else:
-                optimizer = DeepSpeedCPUAdam(model.parameters(), lr=0.01, weight_decay=0.1, adamw_mode=True)
-            engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
-            try:
-                losses = []
-                for inputs, labels in batches:
-                    loss = engine(inputs, labels)
-                    engine.backward(loss if reflow else -loss)
-                    engine.step()
-                    losses.append(loss.detach().clone())
-                results.append((losses, [safe_get_full_fp32_param(p).clone() for p in engine.module.parameters()]))
-            finally:
-                engine.destroy()
-        for expected_group, actual_group in zip(results[0], results[1]):
-            for want, got in zip(expected_group, actual_group):
-                assert torch.equal(got, want)
-
-
+@pytest.mark.parametrize("rejected", ["lion", "bias_correction"])
 @needs_gpu_accelerator
 class TestReflowPartialOffloadRejections(DistributedTest):
     world_size = 1
 
-    def test_lion_is_rejected(self):
-        """ZeRO-Offload steps the device sub-groups with torch Adam only, and so does Reflow."""
-        skip_if_reflow_training_unsupported("lion")
-        model = SimpleModel(hidden_dim=64, nlayers=4)
+    def test_rejected_at_initialize(self, rejected):
+        """ZeRO-Offload steps the device sub-groups with torch Adam, which always applies bias correction; so does
+        Reflow."""
+        skip_if_reflow_training_unsupported(rejected if rejected == "lion" else "adam")
         config = get_partial_offload_config(True, 0.5)
-        config["optimizer"] = {"type": "Lion", "params": {"lr": 1e-4}}
-        with pytest.raises(ValueError, match="Adam/AdamW only, not ReflowCPULion"):
-            deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
-
-    def test_bias_correction_off_is_rejected(self):
-        skip_if_reflow_training_unsupported()
+        if rejected == "lion":
+            config["optimizer"] = {"type": "Lion", "params": {"lr": 1e-4}}
+            match = "Adam/AdamW only, not ReflowCPULion"
+        else:
+            config["optimizer"]["params"]["bias_correction"] = False
+            match = "bias_correction"
         model = SimpleModel(hidden_dim=64, nlayers=4)
-        config = get_partial_offload_config(True, 0.5)
-        config["optimizer"]["params"]["bias_correction"] = False
-        with pytest.raises(ValueError, match="bias_correction"):
+        with pytest.raises(ValueError, match=match):
             deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
 
 
@@ -1157,54 +1081,42 @@ class TestReflowHyperparametersChangedBetweenBackwardAndStep(DistributedTest):
         torch.manual_seed(1234)
         initial_model = SimpleModel(hidden_dim=hidden_dim, nlayers=2)
         batches = make_batches(hidden_dim, count=4)
+        discards = []
 
-        def run(reflow):
-            model = copy.deepcopy(initial_model)
+        def make_config(reflow):
             config = get_offload_clip_config(reflow, gradient_clipping)
             # Several reduce buckets per layer, so Ready previews run during backward on every rank.
             config["zero_optimization"]["reduce_bucket_size"] = 200000
             if reflow:
                 config["zero_optimization"]["reflow"]["persist_ratio"] = persist_ratio
-            engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
-            discards = []
-            if reflow:
-                # Count the steps whose previews step() discarded for changed hyperparameters.
+            return config
+
+        def count_discards(engine):
+            # The steps whose previews step() discarded for changed hyperparameters.
+            if isinstance(engine.optimizer, ReflowOptimizer_Stage3):
                 discard = engine.optimizer._reflow_discard_hyperparams_previews
                 engine.optimizer._reflow_discard_hyperparams_previews = lambda changed: (discards.append(changed),
                                                                                          discard(changed))[1]
-            try:
-                losses = []
-                for step, (inputs, labels) in enumerate(batches):
-                    loss = engine(inputs, labels)
-                    engine.backward(loss)
-                    if reflow:
-                        # The last bucket's Ready is built on the enqueue thread; make sure every preview of
-                        # this step saw the old values before the schedule changes them.
-                        engine.optimizer._bucketwise_drain_enq_executor()
-                    for group in engine.optimizer.param_groups:
-                        group["lr"] = 0.1 * 0.5**(step + 1)
-                        group["weight_decay"] = 0.01 * (step + 1)
-                    engine.step()
-                    losses.append(loss.detach().clone())
-                params = list(engine.module.parameters())
-                return {
-                    "losses": losses,
-                    "fp32_params": [safe_get_full_fp32_param(p).clone() for p in params],
-                    "exp_avg": [safe_get_full_optimizer_state(p, "exp_avg").clone() for p in params],
-                    "exp_avg_sq": [safe_get_full_optimizer_state(p, "exp_avg_sq").clone() for p in params],
-                    "skipped_steps": engine.skipped_steps,
-                    "fused": reflow and any(start is not None for start in engine.optimizer._reflow_fused_from),
-                    "changed_steps": len(discards),
-                }
-            finally:
-                engine.destroy()
 
-        expected = run(reflow=False)
-        actual = run(reflow=True)
+        def change_schedule(engine, step):
+            if isinstance(engine.optimizer, ReflowOptimizer_Stage3):
+                # The last bucket's Ready is built on the enqueue thread; make sure every preview of this step saw
+                # the old values before the schedule changes them.
+                engine.optimizer._bucketwise_drain_enq_executor()
+            for group in engine.optimizer.param_groups:
+                group["lr"] = 0.1 * 0.5**(step + 1)
+                group["weight_decay"] = 0.01 * (step + 1)
+
+        expected, actual = compare_with_zero_offload(initial_model,
+                                                     batches,
+                                                     make_config,
+                                                     on_initialize=count_discards,
+                                                     before_step=change_schedule)
         # Every step changed the values after its backward, and fused commits ran when the share asked for them.
-        assert actual["changed_steps"] == len(batches)
-        assert actual["fused"] == (persist_ratio < 1.0)
-        if actual["fused"]:
+        assert len(discards) == len(batches)
+        fused = any(start is not None for start in actual["optimizer"]._reflow_fused_from)
+        assert fused == (persist_ratio < 1.0)
+        if fused:
             # Rolling back the commits made with the old values is exact to rounding, not bit for bit.
             tolerance = (1e-5, 1e-6)
             assert_collected_close(expected, actual, {
@@ -1214,7 +1126,7 @@ class TestReflowHyperparametersChangedBetweenBackwardAndStep(DistributedTest):
                 "exp_avg_sq": tolerance
             })
         else:
-            assert_collected_equal(expected, actual, keys=("losses", "fp32_params", "exp_avg", "exp_avg_sq"))
+            assert_collected_equal(expected, actual)
 
 
 @needs_gpu_accelerator
@@ -1917,8 +1829,7 @@ class TestReflowPrecisionValidation(DistributedTest):
     def test_initializes_half_precision_zero_init_model(self, precision):
         if precision == "fp16" and not get_accelerator().is_fp16_supported():
             pytest.skip("the accelerator does not support FP16")
-        if not deepspeed.ops.__compatible_ops__.get(ReflowCPUAdamBuilder.NAME, False):
-            pytest.skip("the ReFlow CPU Adam builder is not supported on this accelerator")
+        skip_unless_reflow_builder(ReflowCPUAdamBuilder)
         config = get_variant_config(reflow=True, variant="offload_param")
         dtype = torch.float16 if precision == "fp16" else torch.bfloat16
         if precision == "fp16":
@@ -1936,8 +1847,7 @@ class TestReflowPrecisionValidation(DistributedTest):
 
     def test_initializes_fp32_zero_init_model(self):
         # zero.Init bypasses the engine's model cast; FP32 parameters take the FP32-gradient kernels.
-        if not deepspeed.ops.__compatible_ops__.get(ReflowCPUAdamBuilder.NAME, False):
-            pytest.skip("the ReFlow CPU Adam builder is not supported on this accelerator")
+        skip_unless_reflow_builder(ReflowCPUAdamBuilder)
         config = get_variant_config(reflow=True, variant="offload_param")
         config["bf16"] = {"enabled": False}
         with deepspeed.zero.Init(config_dict_or_path=config, dtype=torch.float32):
@@ -2614,59 +2524,69 @@ class TestReflowFailedCommitStateAccess(DistributedTest):
             engine.destroy()
 
 
+@pytest.mark.parametrize("save_ratio, load_ratio", [(1.0, 1.0), (0.5, 0.5), (0.5, 1.0), (0.5, 0.0)])
 @needs_gpu_accelerator
 class TestReflowCheckpointResume(DistributedTest):
     world_size = [1, 2]
     non_daemonic_procs = True
 
-    def test_resume_matches_uninterrupted_training(self, tmpdir):
-        # A checkpoint immediately after step must include the outstanding Persist update.
+    def test_resume_matches_uninterrupted_training(self, tmpdir, save_ratio, load_ratio):
+        """A checkpoint right after step() holds the outstanding Persist commit and, with offload_optimizer.ratio
+        below 1, the state of the device sub-groups, so a run with any ratio loads it; the same ratio continues bit
+        for bit."""
         skip_if_reflow_training_unsupported()
+        hidden_dim = 64
         torch.manual_seed(1234)
-        model = SimpleModel(hidden_dim=16, nlayers=2)
-        batches = make_batches(16, count=3)
-        config = get_variant_config(True, "adam")
-        config["gradient_clipping"] = 0.1
+        batches = make_batches(hidden_dim, count=3)
         save_dir = str(tmpdir / "resume")
-        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
 
-        def continue_training(current_engine):
+        def initialize(ratio):
+            torch.manual_seed(1234)
+            model = SimpleModel(hidden_dim=hidden_dim, nlayers=4)
+            config = get_partial_offload_config(True, ratio, "clipping")
+            engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+            return engine
+
+        def snapshot(engine):
+            return [tensor for group in master_and_moments(engine.module.parameters()) for tensor in group]
+
+        def continue_training(engine):
             snapshots = []
             for inputs, labels in batches[1:]:
-                loss = current_engine(inputs, labels)
-                current_engine.backward(loss)
-                current_engine.step()
-                params = [safe_get_full_fp32_param(param).clone() for param in current_engine.module.parameters()]
-                moments = [
-                    safe_get_full_optimizer_state(param, "exp_avg").clone()
-                    for param in current_engine.module.parameters()
-                ]
-                snapshots.append((loss.detach().clone(), params, moments))
+                loss = engine(inputs, labels)
+                engine.backward(loss)
+                engine.step()
+                snapshots.append(snapshot(engine) + [loss.detach().clone()])
             return snapshots
 
+        engine = initialize(save_ratio)
         try:
             inputs, labels = batches[0]
             engine.backward(engine(inputs, labels))
             engine.step()
             assert engine.save_checkpoint(save_dir, tag="first")
+            saved = snapshot(engine)
             expected = continue_training(engine)
         finally:
             engine.destroy()
 
-        model = SimpleModel(hidden_dim=16, nlayers=2)
-        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        engine = initialize(load_ratio)
         try:
             loaded_path, _ = engine.load_checkpoint(save_dir, tag="first")
             assert loaded_path is not None
+            # Every sub-group's master and moments are back, wherever its optimizer keeps them now.
+            for want, got in zip(saved, snapshot(engine)):
+                assert torch.equal(want, got)
             actual = continue_training(engine)
         finally:
             engine.destroy()
-
         for expected_step, actual_step in zip(expected, actual):
-            assert torch.equal(expected_step[0], actual_step[0])
-            for expected_group, actual_group in zip(expected_step[1:], actual_step[1:]):
-                for want, got in zip(expected_group, actual_group):
+            for want, got in zip(expected_step, actual_step):
+                if save_ratio == load_ratio:
                     assert torch.equal(want, got)
+                else:
+                    # The sub-groups that changed optimizer continue with the other optimizer's rounding.
+                    assert torch.isfinite(got).all()
 
 
 def get_state_read_config(reflow, gradient_accumulation_steps, warmup_lr):
@@ -3384,21 +3304,27 @@ class TestReflowMaximizeClientInitialization(DistributedTest):
             engine.destroy()
 
 
+@pytest.mark.parametrize("offload_ratio", [1.0, 0.5])
 @needs_gpu_accelerator
 class TestReflowMaximizeTraining(DistributedTest):
     world_size = [1, 2]
 
     @pytest.mark.parametrize('adamw_mode', [False, True])
-    def test_matches_minimizing_negative_loss(self, adamw_mode):
-        # Negating the loss supplies an independent ascent oracle using the existing descent optimizer.
+    def test_matches_minimizing_negative_loss(self, adamw_mode, offload_ratio):
+        """Negating the loss supplies an independent ascent oracle using the existing descent optimizer; with
+        offload_optimizer.ratio below 1 the torch Adam of the device sub-groups takes maximize from the group too."""
         skip_if_reflow_training_unsupported()
         torch.manual_seed(1234)
-        initial = SimpleModel(hidden_dim=16, nlayers=2)
-        batches = make_batches(16, count=5)
+        hidden_dim, nlayers = (16, 2) if offload_ratio == 1.0 else (64, 4)
+        initial = SimpleModel(hidden_dim=hidden_dim, nlayers=nlayers)
+        batches = make_batches(hidden_dim, count=5)
         results = []
         for reflow in (False, True):
             model = copy.deepcopy(initial)
-            config = get_variant_config(reflow, 'client_optimizer')
+            if offload_ratio == 1.0:
+                config = get_variant_config(reflow, 'client_optimizer')
+            else:
+                config = get_partial_offload_config(reflow, offload_ratio, "groups")
             config['zero_force_ds_cpu_optimizer'] = False
             if reflow:
                 optimizer_type = torch.optim.AdamW if adamw_mode else torch.optim.Adam
@@ -3803,9 +3729,6 @@ def get_fused_commit_config(reflow,
         if persist_ratio_clipped is not None:
             config["zero_optimization"]["reflow"]["persist_ratio_clipped"] = persist_ratio_clipped
     return config
-
-
-FUSED_STATE_KEYS = ("exp_avg", "exp_avg_sq")
 
 
 @pytest.mark.parametrize(("gradient_clipping", "loss_scale", "reflow", "expected"), [
