@@ -7,9 +7,11 @@
 
 #if defined(__AVX512__)
 #define REFLOW_STREAM_PACKED(dst, value) _mm256_stream_si256(dst, value)
+#define REFLOW_STREAM_FLOAT(dst, value) _mm512_stream_ps(dst, value)
 #define REFLOW_PACK_FP16(value) _mm512_cvtps_ph(value, _MM_FROUND_TO_NEAREST_INT)
 #elif defined(__AVX256__)
 #define REFLOW_STREAM_PACKED(dst, value) _mm_stream_si128(dst, value)
+#define REFLOW_STREAM_FLOAT(dst, value) _mm256_stream_ps(dst, value)
 #define REFLOW_PACK_FP16(value) _mm256_cvtps_ph(value, _MM_FROUND_TO_NEAREST_INT)
 static __m256 reflow_load_8_bf16_as_f32(const void* data)
 {
@@ -71,27 +73,37 @@ template <int span, typename T>
 inline bool reflow_stream_ready_output(T* dst)
 {
     // The eight-vector loop writes the bulk. Short vector tails and misaligned views use cached
-    // stores.
-    return span == 8 && reinterpret_cast<uintptr_t>(dst) % sizeof(INTV) == 0;
+    // stores. A packed half store needs INTV alignment, an FP32 store a whole vector.
+    constexpr size_t alignment = std::is_same_v<T, float> ? sizeof(AVX_Data) : sizeof(INTV);
+    return span == 8 && reinterpret_cast<uintptr_t>(dst) % alignment == 0;
 }
 
+// The Ready output: FP16/BF16 weights packed from the FP32 vectors, or FP32 weights as they are.
 template <int span, typename T>
 inline void reflow_simd_store_ready(T* dst, AVX_Data* src, bool stream_output)
 {
 #pragma unroll
     for (size_t i = 0; i < span; ++i) {
-        INTV packed;
-        if constexpr (std::is_same_v<T, c10::BFloat16>) {
-            packed = pack_f32_as_bf16_nearest(src[i].data);
-        } else {
-            static_assert(std::is_same_v<T, c10::Half>);
-            packed = REFLOW_PACK_FP16(src[i].data);
-        }
         T* output = dst + SIMD_WIDTH * i;
-        if (stream_output) {
-            REFLOW_STREAM_PACKED(reinterpret_cast<INTV*>(output), packed);
+        if constexpr (std::is_same_v<T, float>) {
+            if (stream_output) {
+                REFLOW_STREAM_FLOAT(output, src[i].data);
+            } else {
+                SIMD_STORE(output, src[i].data);
+            }
         } else {
-            writeAs(output, packed);
+            INTV packed;
+            if constexpr (std::is_same_v<T, c10::BFloat16>) {
+                packed = pack_f32_as_bf16_nearest(src[i].data);
+            } else {
+                static_assert(std::is_same_v<T, c10::Half>);
+                packed = REFLOW_PACK_FP16(src[i].data);
+            }
+            if (stream_output) {
+                REFLOW_STREAM_PACKED(reinterpret_cast<INTV*>(output), packed);
+            } else {
+                writeAs(output, packed);
+            }
         }
     }
 }

@@ -104,10 +104,11 @@ int reflow_create_adam_optimizer(int optimizer_id,
 }
 
 // Half/BFloat16 gradient + FP16/BF16-store path (params only, skips state).
-template <typename ds_store_precision_t,
+template <typename ds_master_precision_t,
+          typename ds_store_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t>
-void Reflow_Adam_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
+void Reflow_Adam_Optimizer::Step_8_FP16_HalfGrad(ds_master_precision_t* _params,
                                                  ds_grad_precision_t* grads_half,
                                                  ds_state_precision_t* _exp_avg,
                                                  ds_state_precision_t* _exp_avg_sq,
@@ -115,10 +116,11 @@ void Reflow_Adam_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
                                                  ds_store_precision_t* half_params,
                                                  float combined_scale)
 {
-    Step_Pass_HalfGrad<ds_store_precision_t,
+    Step_Pass_HalfGrad<ds_master_precision_t,
+                       ds_store_precision_t,
                        ds_grad_precision_t,
                        ds_state_precision_t,
-                       kReflowStoreHalf>(_params_fp32,
+                       kReflowStoreHalf>(_params,
                                          grads_half,
                                          _exp_avg,
                                          _exp_avg_sq,
@@ -129,33 +131,39 @@ void Reflow_Adam_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
 }
 
 // Half/BFloat16 gradient state-only update path.
-template <typename ds_grad_precision_t, typename ds_state_precision_t>
-void Reflow_Adam_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
+template <typename ds_master_precision_t,
+          typename ds_grad_precision_t,
+          typename ds_state_precision_t>
+void Reflow_Adam_Optimizer::Step_8_State_HalfGrad(ds_master_precision_t* _params,
                                                   ds_grad_precision_t* grads_half,
                                                   ds_state_precision_t* _exp_avg,
                                                   ds_state_precision_t* _exp_avg_sq,
                                                   size_t _param_size,
                                                   float combined_scale)
 {
-    Step_Pass_HalfGrad<float, ds_grad_precision_t, ds_state_precision_t, kReflowStoreState>(
-        _params_fp32,
-        grads_half,
-        _exp_avg,
-        _exp_avg_sq,
-        _param_size,
-        static_cast<float*>(nullptr),
-        combined_scale,
-        false);
+    Step_Pass_HalfGrad<ds_master_precision_t,
+                       float,
+                       ds_grad_precision_t,
+                       ds_state_precision_t,
+                       kReflowStoreState>(_params,
+                                          grads_half,
+                                          _exp_avg,
+                                          _exp_avg_sq,
+                                          _param_size,
+                                          static_cast<float*>(nullptr),
+                                          combined_scale,
+                                          false);
 }
 
 // Fused Ready: one pass stores the FP16/BF16 params and, where the block's gradients are finite,
 // the FP32 master and the moments. Blocks are cut from the start of the range this call receives;
 // adjacent spans from different writers merge in the log. A Ready writer runs its blocks itself; a
 // standalone call spreads them over the team.
-template <typename ds_store_precision_t,
+template <typename ds_master_precision_t,
+          typename ds_store_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t>
-void Reflow_Adam_Optimizer::Step_8_Fused_HalfGrad(float* _params_fp32,
+void Reflow_Adam_Optimizer::Step_8_Fused_HalfGrad(ds_master_precision_t* _params,
                                                   ds_grad_precision_t* grads_half,
                                                   ds_state_precision_t* _exp_avg,
                                                   ds_state_precision_t* _exp_avg_sq,
@@ -166,6 +174,7 @@ void Reflow_Adam_Optimizer::Step_8_Fused_HalfGrad(float* _params_fp32,
                                                   size_t log_base)
 {
     using H = ds_store_precision_t;
+    using M = ds_master_precision_t;
     using G = ds_grad_precision_t;
     using S = ds_state_precision_t;
     // Blocks are counted from the start of this range, so every block boundary inside it is
@@ -176,25 +185,25 @@ void Reflow_Adam_Optimizer::Step_8_Fused_HalfGrad(float* _params_fp32,
         const size_t begin = block * kReflowCommitBlockElems;
         const size_t count = std::min(kReflowCommitBlockElems, _param_size - begin);
         if (reflow_all_finite(grads_half + begin, count)) {
-            Step_Pass_HalfGrad<H, G, S, kReflowStoreBoth>(_params_fp32 + begin,
-                                                          grads_half + begin,
-                                                          _exp_avg + begin,
-                                                          _exp_avg_sq + begin,
-                                                          count,
-                                                          half_params + begin,
-                                                          combined_scale,
-                                                          true);
+            Step_Pass_HalfGrad<M, H, G, S, kReflowStoreBoth>(_params + begin,
+                                                             grads_half + begin,
+                                                             _exp_avg + begin,
+                                                             _exp_avg_sq + begin,
+                                                             count,
+                                                             half_params + begin,
+                                                             combined_scale,
+                                                             true);
             commit_log->record(log_base + begin, count);
         } else {
             // The step will be skipped. Leave the master and the moments to the overflow handling.
-            Step_Pass_HalfGrad<H, G, S, kReflowStoreHalf>(_params_fp32 + begin,
-                                                          grads_half + begin,
-                                                          _exp_avg + begin,
-                                                          _exp_avg_sq + begin,
-                                                          count,
-                                                          half_params + begin,
-                                                          combined_scale,
-                                                          true);
+            Step_Pass_HalfGrad<M, H, G, S, kReflowStoreHalf>(_params + begin,
+                                                             grads_half + begin,
+                                                             _exp_avg + begin,
+                                                             _exp_avg_sq + begin,
+                                                             count,
+                                                             half_params + begin,
+                                                             combined_scale,
+                                                             true);
         }
     };
     if (single_ready_writer || blocks <= 1) {
@@ -210,10 +219,11 @@ void Reflow_Adam_Optimizer::Step_8_Fused_HalfGrad(float* _params_fp32,
     }
 }
 
-template <typename ds_store_precision_t,
+template <typename ds_master_precision_t,
+          typename ds_store_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t>
-void Reflow_Adam_Optimizer::Step_8_Rescale_HalfGrad(float* _params_fp32,
+void Reflow_Adam_Optimizer::Step_8_Rescale_HalfGrad(ds_master_precision_t* _params,
                                                     ds_grad_precision_t* grads_half,
                                                     ds_state_precision_t* _exp_avg,
                                                     ds_state_precision_t* _exp_avg_sq,
@@ -224,42 +234,43 @@ void Reflow_Adam_Optimizer::Step_8_Rescale_HalfGrad(float* _params_fp32,
 {
     size_t rounded_size = 0;
 #if defined(__AVX512__) or defined(__AVX256__)
+    using M = ds_master_precision_t;
     using G = ds_grad_precision_t;
     using S = ds_state_precision_t;
     using H = ds_store_precision_t;
-    Rescale_AVX_HalfGrad<8, G, S, H>(&rounded_size,
-                                     _params_fp32,
-                                     grads_half,
-                                     _exp_avg,
-                                     _exp_avg_sq,
-                                     _param_size,
-                                     half_params,
-                                     old_scale,
-                                     new_scale);
+    Rescale_AVX_HalfGrad<8, M, G, S, H>(&rounded_size,
+                                        _params,
+                                        grads_half,
+                                        _exp_avg,
+                                        _exp_avg_sq,
+                                        _param_size,
+                                        half_params,
+                                        old_scale,
+                                        new_scale);
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Rescale_AVX_HalfGrad<4, G, S, H>(&tail_rounded_size,
-                                         _params_fp32 + rounded_size,
-                                         grads_half + rounded_size,
-                                         _exp_avg + rounded_size,
-                                         _exp_avg_sq + rounded_size,
-                                         _param_size - rounded_size,
-                                         half_params + rounded_size,
-                                         old_scale,
-                                         new_scale);
+        Rescale_AVX_HalfGrad<4, M, G, S, H>(&tail_rounded_size,
+                                            _params + rounded_size,
+                                            grads_half + rounded_size,
+                                            _exp_avg + rounded_size,
+                                            _exp_avg_sq + rounded_size,
+                                            _param_size - rounded_size,
+                                            half_params + rounded_size,
+                                            old_scale,
+                                            new_scale);
         rounded_size += tail_rounded_size;
     }
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Rescale_AVX_HalfGrad<1, G, S, H>(&tail_rounded_size,
-                                         _params_fp32 + rounded_size,
-                                         grads_half + rounded_size,
-                                         _exp_avg + rounded_size,
-                                         _exp_avg_sq + rounded_size,
-                                         _param_size - rounded_size,
-                                         half_params + rounded_size,
-                                         old_scale,
-                                         new_scale);
+        Rescale_AVX_HalfGrad<1, M, G, S, H>(&tail_rounded_size,
+                                            _params + rounded_size,
+                                            grads_half + rounded_size,
+                                            _exp_avg + rounded_size,
+                                            _exp_avg_sq + rounded_size,
+                                            _param_size - rounded_size,
+                                            half_params + rounded_size,
+                                            old_scale,
+                                            new_scale);
         rounded_size += tail_rounded_size;
     }
 #endif
@@ -274,7 +285,7 @@ void Reflow_Adam_Optimizer::Step_8_Rescale_HalfGrad(float* _params_fp32,
             _param_size - rounded_size, 1, single_ready_writer, false, [&](size_t index) {
                 const size_t k = rounded_size + index;
                 const float grad = static_cast<float>(grads_half[k]);
-                float param = _params_fp32[k];
+                float param = static_cast<float>(_params[k]);
                 float momentum = static_cast<float>(_exp_avg[k]);
                 float variance = static_cast<float>(_exp_avg_sq[k]);
 
@@ -292,7 +303,7 @@ void Reflow_Adam_Optimizer::Step_8_Rescale_HalfGrad(float* _params_fp32,
                 update = momentum / (sqrt(variance) * _bias_correction2 + _eps);
                 param = update * step_size + param;
 
-                _params_fp32[k] = param;
+                _params[k] = static_cast<ds_master_precision_t>(param);
                 _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
                 _exp_avg_sq[k] = static_cast<ds_state_precision_t>(variance);
                 half_params[k] = ds_store_precision_t(param);
@@ -300,8 +311,10 @@ void Reflow_Adam_Optimizer::Step_8_Rescale_HalfGrad(float* _params_fp32,
     }
 }
 
-template <typename ds_grad_precision_t, typename ds_state_precision_t>
-void Reflow_Adam_Optimizer::Step_8_Rollback_HalfGrad(float* _params_fp32,
+template <typename ds_master_precision_t,
+          typename ds_grad_precision_t,
+          typename ds_state_precision_t>
+void Reflow_Adam_Optimizer::Step_8_Rollback_HalfGrad(ds_master_precision_t* _params,
                                                      ds_grad_precision_t* grads_half,
                                                      ds_state_precision_t* _exp_avg,
                                                      ds_state_precision_t* _exp_avg_sq,
@@ -310,35 +323,31 @@ void Reflow_Adam_Optimizer::Step_8_Rollback_HalfGrad(float* _params_fp32,
 {
     size_t rounded_size = 0;
 #if defined(__AVX512__) or defined(__AVX256__)
+    using M = ds_master_precision_t;
     using G = ds_grad_precision_t;
     using S = ds_state_precision_t;
-    Rollback_AVX_HalfGrad<8, G, S>(&rounded_size,
-                                   _params_fp32,
-                                   grads_half,
-                                   _exp_avg,
-                                   _exp_avg_sq,
-                                   _param_size,
-                                   combined_scale);
+    Rollback_AVX_HalfGrad<8, M, G, S>(
+        &rounded_size, _params, grads_half, _exp_avg, _exp_avg_sq, _param_size, combined_scale);
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Rollback_AVX_HalfGrad<4, G, S>(&tail_rounded_size,
-                                       _params_fp32 + rounded_size,
-                                       grads_half + rounded_size,
-                                       _exp_avg + rounded_size,
-                                       _exp_avg_sq + rounded_size,
-                                       _param_size - rounded_size,
-                                       combined_scale);
+        Rollback_AVX_HalfGrad<4, M, G, S>(&tail_rounded_size,
+                                          _params + rounded_size,
+                                          grads_half + rounded_size,
+                                          _exp_avg + rounded_size,
+                                          _exp_avg_sq + rounded_size,
+                                          _param_size - rounded_size,
+                                          combined_scale);
         rounded_size += tail_rounded_size;
     }
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Rollback_AVX_HalfGrad<1, G, S>(&tail_rounded_size,
-                                       _params_fp32 + rounded_size,
-                                       grads_half + rounded_size,
-                                       _exp_avg + rounded_size,
-                                       _exp_avg_sq + rounded_size,
-                                       _param_size - rounded_size,
-                                       combined_scale);
+        Rollback_AVX_HalfGrad<1, M, G, S>(&tail_rounded_size,
+                                          _params + rounded_size,
+                                          grads_half + rounded_size,
+                                          _exp_avg + rounded_size,
+                                          _exp_avg_sq + rounded_size,
+                                          _param_size - rounded_size,
+                                          combined_scale);
         rounded_size += tail_rounded_size;
     }
 #endif
@@ -354,7 +363,7 @@ void Reflow_Adam_Optimizer::Step_8_Rollback_HalfGrad(float* _params_fp32,
             _param_size - rounded_size, 1, single_ready_writer, false, [&](size_t index) {
                 const size_t k = rounded_size + index;
                 float grad = static_cast<float>(grads_half[k]) * unscale;
-                float param = _params_fp32[k];
+                float param = static_cast<float>(_params[k]);
                 float momentum = static_cast<float>(_exp_avg[k]);
                 float variance = static_cast<float>(_exp_avg_sq[k]);
 
@@ -367,7 +376,7 @@ void Reflow_Adam_Optimizer::Step_8_Rollback_HalfGrad(float* _params_fp32,
                 variance = (grad * grad) * (_betta2 - 1) + variance;
                 variance = std::max(variance * inv_betta2, 0.0f);
 
-                _params_fp32[k] = param;
+                _params[k] = static_cast<ds_master_precision_t>(param);
                 _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
                 _exp_avg_sq[k] = static_cast<ds_state_precision_t>(variance);
             });
@@ -447,12 +456,13 @@ int reflow_adam_halfgrad_entry(const char* name,
     const unsigned int threads =
         reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
     worker_opt.single_ready_writer = work != nullptr;
-    auto dispatch = [&](auto half, auto state) {
+    auto dispatch = [&](auto master, auto half, auto state) {
+        using Master = decltype(master);
         using Half = decltype(half);
         using State = decltype(state);
         auto kernel =
             make_kernel(worker_opt,
-                        params_c.data_ptr<float>(),
+                        params_c.data_ptr<Master>(),
                         grads_c.data_ptr<Half>(),
                         exp_avg_c.data_ptr<State>(),
                         exp_avg_sq_c.data_ptr<State>(),
@@ -466,7 +476,8 @@ int reflow_adam_halfgrad_entry(const char* name,
                             ready_event,
                             param_size);
     };
-    reflow_dispatch_half_state(name, grads_c.scalar_type(), exp_avg_c.scalar_type(), dispatch);
+    reflow_dispatch_types(
+        name, params_c.scalar_type(), grads_c.scalar_type(), exp_avg_c.scalar_type(), dispatch);
     return 0;
 }
 
@@ -516,15 +527,16 @@ int reflow_ds_adam_step_params_halfgrad(int optimizer_id,
                                       destination_offset,
                                       ready_event,
                                       [&](Reflow_Adam_Optimizer& opt,
-                                          float* params,
+                                          auto* params,
                                           auto* grad,
                                           auto* momentum,
                                           auto* variance,
                                           auto* output) {
+                                          using Master = std::remove_pointer_t<decltype(params)>;
                                           using Half = std::remove_pointer_t<decltype(grad)>;
                                           using State = std::remove_pointer_t<decltype(momentum)>;
                                           return [=](size_t start, size_t size) mutable {
-                                              opt.Step_8_FP16_HalfGrad<Half, Half, State>(
+                                              opt.Step_8_FP16_HalfGrad<Master, Half, Half, State>(
                                                   params + start,
                                                   grad + start,
                                                   momentum + start,
@@ -581,15 +593,16 @@ int reflow_ds_adam_fused_step_halfgrad(int optimizer_id,
                                       destination_offset,
                                       ready_event,
                                       [&](Reflow_Adam_Optimizer& opt,
-                                          float* params,
+                                          auto* params,
                                           auto* grad,
                                           auto* momentum,
                                           auto* variance,
                                           auto* output) {
+                                          using Master = std::remove_pointer_t<decltype(params)>;
                                           using Half = std::remove_pointer_t<decltype(grad)>;
                                           using State = std::remove_pointer_t<decltype(momentum)>;
                                           return [=](size_t start, size_t size) mutable {
-                                              opt.Step_8_Fused_HalfGrad<Half, Half, State>(
+                                              opt.Step_8_Fused_HalfGrad<Master, Half, Half, State>(
                                                   params + start,
                                                   grad + start,
                                                   momentum + start,
@@ -628,44 +641,45 @@ int reflow_ds_adam_rescale_halfgrad(int optimizer_id,
         old_scale = -old_scale;
         new_scale = -new_scale;
     }
-    return reflow_adam_halfgrad_entry("reflow_ds_adam_rescale_halfgrad",
-                                      optimizer_id,
-                                      step,
-                                      lr,
-                                      beta1,
-                                      beta2,
-                                      epsilon,
-                                      weight_decay,
-                                      bias_correction,
-                                      params_fp32,
-                                      grads,
-                                      exp_avg,
-                                      exp_avg_sq,
-                                      &half_params,
-                                      /*writes_state=*/true,
-                                      work,
-                                      destination_offset,
-                                      ready_event,
-                                      [&](Reflow_Adam_Optimizer& opt,
-                                          float* params,
-                                          auto* grad,
-                                          auto* momentum,
-                                          auto* variance,
-                                          auto* output) {
-                                          using Half = std::remove_pointer_t<decltype(grad)>;
-                                          using State = std::remove_pointer_t<decltype(momentum)>;
-                                          return [=](size_t start, size_t size) mutable {
-                                              opt.Step_8_Rescale_HalfGrad<Half, Half, State>(
-                                                  params + start,
-                                                  grad + start,
-                                                  momentum + start,
-                                                  variance + start,
-                                                  size,
-                                                  output + start,
-                                                  old_scale,
-                                                  new_scale);
-                                          };
-                                      });
+    return reflow_adam_halfgrad_entry(
+        "reflow_ds_adam_rescale_halfgrad",
+        optimizer_id,
+        step,
+        lr,
+        beta1,
+        beta2,
+        epsilon,
+        weight_decay,
+        bias_correction,
+        params_fp32,
+        grads,
+        exp_avg,
+        exp_avg_sq,
+        &half_params,
+        /*writes_state=*/true,
+        work,
+        destination_offset,
+        ready_event,
+        [&](Reflow_Adam_Optimizer& opt,
+            auto* params,
+            auto* grad,
+            auto* momentum,
+            auto* variance,
+            auto* output) {
+            using Master = std::remove_pointer_t<decltype(params)>;
+            using Half = std::remove_pointer_t<decltype(grad)>;
+            using State = std::remove_pointer_t<decltype(momentum)>;
+            return [=](size_t start, size_t size) mutable {
+                opt.Step_8_Rescale_HalfGrad<Master, Half, Half, State>(params + start,
+                                                                       grad + start,
+                                                                       momentum + start,
+                                                                       variance + start,
+                                                                       size,
+                                                                       output + start,
+                                                                       old_scale,
+                                                                       new_scale);
+            };
+        });
 }
 
 // Undo a fused step, up to rounding, on the caller's team.
@@ -704,16 +718,17 @@ int reflow_ds_adam_rollback_halfgrad(int optimizer_id,
                                       0,
                                       nullptr,
                                       [&](Reflow_Adam_Optimizer& opt,
-                                          float* params,
+                                          auto* params,
                                           auto* grad,
                                           auto* momentum,
                                           auto* variance,
                                           auto* output) {
+                                          using Master = std::remove_pointer_t<decltype(params)>;
                                           using Half = std::remove_pointer_t<decltype(grad)>;
                                           using State = std::remove_pointer_t<decltype(momentum)>;
                                           return [=](size_t start, size_t size) mutable {
                                               (void)output;
-                                              opt.Step_8_Rollback_HalfGrad<Half, State>(
+                                              opt.Step_8_Rollback_HalfGrad<Master, Half, State>(
                                                   params + start,
                                                   grad + start,
                                                   momentum + start,
@@ -760,63 +775,33 @@ int reflow_ds_adam_state_step_halfgrad(int optimizer_id,
         return 0;
     }
 
-    c10::ScalarType param_type = at::typeMetaToScalarType(params_c.options().dtype());
-    c10::ScalarType grad_type = at::typeMetaToScalarType(grads_c.options().dtype());
-    c10::ScalarType state_type = at::typeMetaToScalarType(exp_avg_c.options().dtype());
-
-    if (param_type != torch::kFloat32) {
+    try {
+        reflow_check_halfgrad_types(
+            "reflow_ds_adam_state_step_halfgrad", params_c, grads_c, nullptr);
+        std::shared_ptr<Reflow_Adam_Optimizer> opt = s_reflow_optimizers[optimizer_id].state_opt;
+        if (!skip_increment_step) {
+            opt->IncrementStep(step, beta1, beta2);
+            opt->update_state(lr, epsilon, weight_decay, bias_correction);
+        }
+        auto dispatch = [&](auto master, auto half, auto state) {
+            using Master = decltype(master);
+            using Half = decltype(half);
+            using State = decltype(state);
+            opt->Step_8_State_HalfGrad<Master, Half, State>(params_c.data_ptr<Master>(),
+                                                            grads_c.data_ptr<Half>(),
+                                                            exp_avg_c.data_ptr<State>(),
+                                                            exp_avg_sq_c.data_ptr<State>(),
+                                                            param_size,
+                                                            combined_scale);
+        };
+        reflow_dispatch_types("reflow_ds_adam_state_step_halfgrad",
+                              params_c.scalar_type(),
+                              grads_c.scalar_type(),
+                              exp_avg_c.scalar_type(),
+                              dispatch);
+    } catch (...) {
         omp_set_num_threads(original_num_threads);
-        throw std::runtime_error("reflow_ds_adam_state_step_halfgrad expects FP32 params tensor");
-    }
-    if (grad_type != torch::kFloat16 && grad_type != torch::kBFloat16) {
-        omp_set_num_threads(original_num_threads);
-        throw std::runtime_error(
-            "reflow_ds_adam_state_step_halfgrad expects FP16 or BF16 gradient tensor");
-    }
-
-    std::shared_ptr<Reflow_Adam_Optimizer> opt = s_reflow_optimizers[optimizer_id].state_opt;
-    if (!skip_increment_step) {
-        opt->IncrementStep(step, beta1, beta2);
-        opt->update_state(lr, epsilon, weight_decay, bias_correction);
-    }
-#if defined(__AVX512__) or defined(__AVX256__)
-    if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
-        opt->Step_8_State_HalfGrad<c10::Half, float>(params_c.data_ptr<float>(),
-                                                     grads_c.data_ptr<c10::Half>(),
-                                                     exp_avg_c.data_ptr<float>(),
-                                                     exp_avg_sq_c.data_ptr<float>(),
-                                                     param_size,
-                                                     combined_scale);
-    } else if (grad_type == torch::kFloat16 && state_type == torch::kFloat16) {
-        opt->Step_8_State_HalfGrad<c10::Half, c10::Half>(params_c.data_ptr<float>(),
-                                                         grads_c.data_ptr<c10::Half>(),
-                                                         exp_avg_c.data_ptr<c10::Half>(),
-                                                         exp_avg_sq_c.data_ptr<c10::Half>(),
-                                                         param_size,
-                                                         combined_scale);
-#if defined(__AVX512__) or defined(__AVX256__)
-    } else if (grad_type == torch::kBFloat16 && state_type == torch::kFloat32) {
-        opt->Step_8_State_HalfGrad<c10::BFloat16, float>(params_c.data_ptr<float>(),
-                                                         grads_c.data_ptr<c10::BFloat16>(),
-                                                         exp_avg_c.data_ptr<float>(),
-                                                         exp_avg_sq_c.data_ptr<float>(),
-                                                         param_size,
-                                                         combined_scale);
-    } else if (grad_type == torch::kBFloat16 && state_type == torch::kBFloat16) {
-        opt->Step_8_State_HalfGrad<c10::BFloat16, c10::BFloat16>(
-            params_c.data_ptr<float>(),
-            grads_c.data_ptr<c10::BFloat16>(),
-            exp_avg_c.data_ptr<c10::BFloat16>(),
-            exp_avg_sq_c.data_ptr<c10::BFloat16>(),
-            param_size,
-            combined_scale);
-#endif
-    } else
-#endif
-    {
-        omp_set_num_threads(original_num_threads);
-        throw std::runtime_error(
-            "reflow_ds_adam_state_step_halfgrad: unsupported combination of grad/state dtypes");
+        throw;
     }
     omp_set_num_threads(original_num_threads);
     return 0;
@@ -920,6 +905,34 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
     }
 #endif
 
+#if defined(__AVX512__) or defined(__AVX256__)
+    if (dst_type == torch::kFloat32) {
+        float* dst_ptr = dst_c.data_ptr<float>();
+        float* src_ptr = src_c.data_ptr<float>();
+
+        constexpr int span = 8;
+        size_t rounded_size = ROUND_DOWN(param_size, SIMD_WIDTH * span);
+
+        ReflowCPUAffinity affinity;
+#pragma omp parallel num_threads(num_threads)
+        {
+            affinity.apply();
+#pragma omp for schedule(static) nowait
+            for (size_t i = 0; i < rounded_size; i += SIMD_WIDTH * span) {
+                AVX_Data dst_4[span];
+                AVX_Data src_4[span];
+                reflow_simd_load<span>(dst_4, dst_ptr + i);
+                reflow_simd_load<span>(src_4, src_ptr + i);
+                simd_add<span>(dst_4, dst_4, src_4);
+                reflow_simd_store<span>(dst_ptr + i, dst_4);
+            }
+        }
+
+        for (size_t i = rounded_size; i < param_size; ++i) { dst_ptr[i] += src_ptr[i]; }
+        return 0;
+    }
+#endif
+
     throw std::runtime_error(
-        "reflow_ds_bf16_accumulate: only BF16 and FP16 (with AVX2/AVX512) are supported");
+        "reflow_ds_bf16_accumulate: only BF16, FP16 and FP32 (with AVX2/AVX512) are supported");
 }

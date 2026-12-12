@@ -51,20 +51,24 @@ public:
 
 #if defined(__AVX512__) or defined(__AVX256__)
     // Half/BFloat16 gradient path that updates params (FP32 master) + state.
-    template <int span, typename ds_grad_precision_t, typename ds_state_precision_t>
+    template <int span,
+              typename ds_master_precision_t,
+              typename ds_grad_precision_t,
+              typename ds_state_precision_t>
     void Step_AVX_HalfGrad(size_t* rounded_size,
-                           float* _params_fp32,
+                           ds_master_precision_t* _params,
                            ds_grad_precision_t* grads_half,
                            ds_state_precision_t* _exp_avg,
                            size_t param_size,
                            float combined_scale = 1.0f);
     // Half/BFloat16 gradient path that updates params only, stored to FP16/BF16.
     template <int span,
+              typename ds_master_precision_t,
               typename ds_store_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t>
     void Step_AVX_FP16_HalfGrad(size_t* rounded_size,
-                                float* _params_fp32,
+                                ds_master_precision_t* _params,
                                 ds_grad_precision_t* grads_half,
                                 ds_state_precision_t* _exp_avg,
                                 size_t param_size,
@@ -73,10 +77,11 @@ public:
 #endif
 
     // Half/BFloat16 gradient wrapper, params-only FP16/BF16 store.
-    template <typename ds_store_precision_t,
+    template <typename ds_master_precision_t,
+              typename ds_store_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t>
-    void Step_8_FP16_HalfGrad(float* _params_fp32,
+    void Step_8_FP16_HalfGrad(ds_master_precision_t* _params,
                               ds_grad_precision_t* grads_half,
                               ds_state_precision_t* _exp_avg,
                               size_t _param_size,
@@ -84,8 +89,10 @@ public:
                               float combined_scale);
 
     // Half/BFloat16 gradient wrapper, params (FP32 master) + state update.
-    template <typename ds_grad_precision_t, typename ds_state_precision_t>
-    void Step_8_State_HalfGrad(float* _params_fp32,
+    template <typename ds_master_precision_t,
+              typename ds_grad_precision_t,
+              typename ds_state_precision_t>
+    void Step_8_State_HalfGrad(ds_master_precision_t* _params,
                                ds_grad_precision_t* grads_half,
                                ds_state_precision_t* _exp_avg,
                                size_t _param_size,
@@ -129,9 +136,12 @@ private:
 /* Half/BFloat16 gradient path: params stay FP32, grads are Half/BFloat16,
  * arithmetic is FP32, and the deferred commit writes the FP32 master and momentum.
  */
-template <int span, typename ds_grad_precision_t, typename ds_state_precision_t>
+template <int span,
+          typename ds_master_precision_t,
+          typename ds_grad_precision_t,
+          typename ds_state_precision_t>
 void Reflow_Lion_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
-                                              float* _params_fp32,
+                                              ds_master_precision_t* _params,
                                               ds_grad_precision_t* grads_half,
                                               ds_state_precision_t* _exp_avg,
                                               size_t _param_size,
@@ -176,7 +186,7 @@ void Reflow_Lion_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
         AVX_Data momentum_4[span];
         reflow_simd_load<span>(momentum_4, _exp_avg + i);
         AVX_Data param_4[span];
-        reflow_simd_load<span>(param_4, _params_fp32 + i);
+        reflow_simd_load<span>(param_4, _params + i);
 
         AVX_Data tmp_4[span];
         simd_mul<span>(tmp_4, momentum_4, betta1_4);
@@ -192,7 +202,7 @@ void Reflow_Lion_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
         simd_mul<span>(momentum_4, momentum_4, betta2_4);
         simd_fma<span>(momentum_4, grad_4, betta2_minus1_4, momentum_4);
 
-        reflow_simd_store<span>(_params_fp32 + i, param_4);
+        reflow_simd_store<span>(_params + i, param_4);
         reflow_simd_store<span>(_exp_avg + i, momentum_4);
     });
 
@@ -202,11 +212,12 @@ void Reflow_Lion_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
 // Step_AVX_FP16_HalfGrad: update params only, store to FP16/BF16 buffer (skips
 // the FP32 master and state). This is the foreground Phase-1 BF16 producer.
 template <int span,
+          typename ds_master_precision_t,
           typename ds_store_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t>
 void Reflow_Lion_Optimizer::Step_AVX_FP16_HalfGrad(size_t* rounded_size,
-                                                   float* _params_fp32,
+                                                   ds_master_precision_t* _params,
                                                    ds_grad_precision_t* grads_half,
                                                    ds_state_precision_t* _exp_avg,
                                                    size_t _param_size,
@@ -251,7 +262,7 @@ void Reflow_Lion_Optimizer::Step_AVX_FP16_HalfGrad(size_t* rounded_size,
             AVX_Data momentum_4[span];
             reflow_simd_load<span>(momentum_4, _exp_avg + i);
             AVX_Data param_4[span];
-            reflow_simd_load<span>(param_4, _params_fp32 + i);
+            reflow_simd_load<span>(param_4, _params + i);
 
             AVX_Data tmp_4[span];
             simd_mul<span>(tmp_4, momentum_4, betta1_4);

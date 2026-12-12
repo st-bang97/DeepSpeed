@@ -600,43 +600,63 @@ inline void reflow_ready_loop(size_t size,
 // ---- Shared by the Adam and Lion Ready entry points
 // -------------------------------------------------
 
+// The gradients are FP16, BF16 or FP32; the master is FP32 or, when the weights are their own
+// low-precision master, of the gradient dtype; the Ready output always has the gradient dtype.
 inline void reflow_check_halfgrad_types(const char* name,
                                         const torch::Tensor& params,
                                         const torch::Tensor& grads,
                                         const torch::Tensor* half_params)
 {
-    if (params.scalar_type() != torch::kFloat32) {
-        throw std::runtime_error(std::string(name) + " expects FP32 params tensor");
+    const auto grad_type = grads.scalar_type();
+    if (grad_type != torch::kFloat16 && grad_type != torch::kBFloat16 &&
+        grad_type != torch::kFloat32) {
+        throw std::runtime_error(std::string(name) +
+                                 " expects an FP16, BF16 or FP32 gradient tensor");
     }
-    if (grads.scalar_type() != torch::kFloat16 && grads.scalar_type() != torch::kBFloat16) {
-        throw std::runtime_error(std::string(name) + " expects FP16 or BF16 gradient tensor");
+    if (params.scalar_type() != torch::kFloat32 && params.scalar_type() != grad_type) {
+        throw std::runtime_error(std::string(name) +
+                                 " expects an FP32 master, or a master of the gradient dtype");
     }
-    if (half_params && half_params->scalar_type() != grads.scalar_type()) {
+    if (half_params && half_params->scalar_type() != grad_type) {
         throw std::runtime_error(std::string(name) + " expects half_params of the gradient dtype");
     }
 }
 
-// Call dispatch(half, state) for the supported gradient/state dtype pair.
+// Call dispatch(master, grad, state) for a supported master/gradient/state dtype triple: the
+// moments are FP32 or of the gradient dtype, the master FP32 or of the gradient dtype.
 template <typename Dispatch>
-void reflow_dispatch_half_state(const char* name,
-                                c10::ScalarType grad_type,
-                                c10::ScalarType state_type,
-                                Dispatch dispatch)
+void reflow_dispatch_types(const char* name,
+                           c10::ScalarType master_type,
+                           c10::ScalarType grad_type,
+                           c10::ScalarType state_type,
+                           Dispatch dispatch)
 {
 #if defined(__AVX512__) || defined(__AVX256__)
+    auto with_master = [&](auto grad, auto state) {
+        if (master_type == torch::kFloat32) {
+            dispatch(float{}, grad, state);
+        } else if (master_type == grad_type) {
+            dispatch(grad, grad, state);
+        } else {
+            throw std::runtime_error(std::string(name) +
+                                     ": unsupported combination of master/grad/state dtypes");
+        }
+    };
     if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
-        dispatch(c10::Half{}, float{});
+        with_master(c10::Half{}, float{});
     } else if (grad_type == torch::kFloat16 && state_type == torch::kFloat16) {
-        dispatch(c10::Half{}, c10::Half{});
+        with_master(c10::Half{}, c10::Half{});
     } else if (grad_type == torch::kBFloat16 && state_type == torch::kFloat32) {
-        dispatch(c10::BFloat16{}, float{});
+        with_master(c10::BFloat16{}, float{});
     } else if (grad_type == torch::kBFloat16 && state_type == torch::kBFloat16) {
-        dispatch(c10::BFloat16{}, c10::BFloat16{});
+        with_master(c10::BFloat16{}, c10::BFloat16{});
+    } else if (grad_type == torch::kFloat32 && state_type == torch::kFloat32) {
+        with_master(float{}, float{});
     } else
 #endif
     {
         throw std::runtime_error(std::string(name) +
-                                 ": unsupported combination of store/grad/state dtypes");
+                                 ": unsupported combination of master/grad/state dtypes");
     }
 }
 

@@ -82,12 +82,13 @@ public:
     // Adam over the SIMD-aligned prefix of a half-precision gradient. store_mode selects the
     // new FP16/BF16 params (param generation), the FP32 master and the state (commit), or both.
     template <int span,
+              typename ds_master_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t,
               typename ds_store_precision_t,
               int store_mode>
     void Step_AVX_HalfGrad(size_t* rounded_size,
-                           float* _params_fp32,
+                           ds_master_precision_t* _params,
                            ds_grad_precision_t* grads_half,
                            ds_state_precision_t* _exp_avg,
                            ds_state_precision_t* _exp_avg_sq,
@@ -97,6 +98,7 @@ public:
                            bool serial);
 
     template <int span,
+              typename ds_master_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t,
               typename ds_store_precision_t,
@@ -105,7 +107,7 @@ public:
               bool decay_param,
               int store_mode>
     void Step_AVX_HalfGrad_Loop(size_t rounded_size,
-                                float* _params_fp32,
+                                ds_master_precision_t* _params,
                                 ds_grad_precision_t* grads_half,
                                 ds_state_precision_t* _exp_avg,
                                 ds_state_precision_t* _exp_avg_sq,
@@ -115,11 +117,12 @@ public:
 
     // Turn a committed step at old_scale into the step at new_scale, in one pass.
     template <int span,
+              typename ds_master_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t,
               typename ds_store_precision_t>
     void Rescale_AVX_HalfGrad(size_t* rounded_size,
-                              float* _params_fp32,
+                              ds_master_precision_t* _params,
                               ds_grad_precision_t* grads_half,
                               ds_state_precision_t* _exp_avg,
                               ds_state_precision_t* _exp_avg_sq,
@@ -129,9 +132,12 @@ public:
                               float new_scale);
 
     // Undo a committed step.
-    template <int span, typename ds_grad_precision_t, typename ds_state_precision_t>
+    template <int span,
+              typename ds_master_precision_t,
+              typename ds_grad_precision_t,
+              typename ds_state_precision_t>
     void Rollback_AVX_HalfGrad(size_t* rounded_size,
-                               float* _params_fp32,
+                               ds_master_precision_t* _params,
                                ds_grad_precision_t* grads_half,
                                ds_state_precision_t* _exp_avg,
                                ds_state_precision_t* _exp_avg_sq,
@@ -183,10 +189,11 @@ public:
     inline int get_num_threads() const { return _num_threads; }
 
     // Half/BFloat16 gradient wrapper, params-only FP16/BF16 store.
-    template <typename ds_store_precision_t,
+    template <typename ds_master_precision_t,
+              typename ds_store_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t>
-    void Step_8_FP16_HalfGrad(float* _params_fp32,
+    void Step_8_FP16_HalfGrad(ds_master_precision_t* _params,
                               ds_grad_precision_t* grads_half,
                               ds_state_precision_t* _exp_avg,
                               ds_state_precision_t* _exp_avg_sq,
@@ -194,8 +201,10 @@ public:
                               ds_store_precision_t* half_params,
                               float combined_scale);
     // Half/BFloat16 gradient wrapper, state-only update.
-    template <typename ds_grad_precision_t, typename ds_state_precision_t>
-    void Step_8_State_HalfGrad(float* _params_fp32,
+    template <typename ds_master_precision_t,
+              typename ds_grad_precision_t,
+              typename ds_state_precision_t>
+    void Step_8_State_HalfGrad(ds_master_precision_t* _params,
                                ds_grad_precision_t* grads_half,
                                ds_state_precision_t* _exp_avg,
                                ds_state_precision_t* _exp_avg_sq,
@@ -203,10 +212,11 @@ public:
                                float combined_scale = 1.0f);
     // Fused Ready: the FP16/BF16 params and, block by block where the gradients are finite, the
     // FP32 master and the state. Committed blocks are logged at log_base + their offset.
-    template <typename ds_store_precision_t,
+    template <typename ds_master_precision_t,
+              typename ds_store_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t>
-    void Step_8_Fused_HalfGrad(float* _params_fp32,
+    void Step_8_Fused_HalfGrad(ds_master_precision_t* _params,
                                ds_grad_precision_t* grads_half,
                                ds_state_precision_t* _exp_avg,
                                ds_state_precision_t* _exp_avg_sq,
@@ -218,10 +228,11 @@ public:
     // Change a fused step committed at old_scale into the step at new_scale and regenerate the
     // FP16/BF16 params. The decay term does not depend on the gradient scale, so only the Adam
     // update is undone and redone; the result differs from a fresh step by rounding only.
-    template <typename ds_store_precision_t,
+    template <typename ds_master_precision_t,
+              typename ds_store_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t>
-    void Step_8_Rescale_HalfGrad(float* _params_fp32,
+    void Step_8_Rescale_HalfGrad(ds_master_precision_t* _params,
                                  ds_grad_precision_t* grads_half,
                                  ds_state_precision_t* _exp_avg,
                                  ds_state_precision_t* _exp_avg_sq,
@@ -230,8 +241,10 @@ public:
                                  float old_scale,
                                  float new_scale);
     // Undo a fused step on finite gradients, up to rounding.
-    template <typename ds_grad_precision_t, typename ds_state_precision_t>
-    void Step_8_Rollback_HalfGrad(float* _params_fp32,
+    template <typename ds_master_precision_t,
+              typename ds_grad_precision_t,
+              typename ds_state_precision_t>
+    void Step_8_Rollback_HalfGrad(ds_master_precision_t* _params,
                                   ds_grad_precision_t* grads_half,
                                   ds_state_precision_t* _exp_avg,
                                   ds_state_precision_t* _exp_avg_sq,
@@ -241,11 +254,12 @@ public:
 private:
     // One pass over the span: the SIMD loops of decreasing width, then the scalar tail. With
     // serial, every loop runs on the calling thread.
-    template <typename ds_store_precision_t,
+    template <typename ds_master_precision_t,
+              typename ds_store_precision_t,
               typename ds_grad_precision_t,
               typename ds_state_precision_t,
               int store_mode>
-    void Step_Pass_HalfGrad(float* _params_fp32,
+    void Step_Pass_HalfGrad(ds_master_precision_t* _params,
                             ds_grad_precision_t* grads_half,
                             ds_state_precision_t* _exp_avg,
                             ds_state_precision_t* _exp_avg_sq,
@@ -279,12 +293,13 @@ private:
  * arithmetic is FP32, results stored to FP32 params and state.
  */
 template <int span,
+          typename ds_master_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t,
           typename ds_store_precision_t,
           int store_mode>
 void Reflow_Adam_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
-                                              float* _params_fp32,
+                                              ds_master_precision_t* _params,
                                               ds_grad_precision_t* grads_half,
                                               ds_state_precision_t* _exp_avg,
                                               ds_state_precision_t* _exp_avg_sq,
@@ -300,63 +315,64 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
     bool unscale_grads = (combined_scale != 1.0f);
     bool decay_grad = (_weight_decay > 0 && !_adamw_mode);
     bool decay_param = (_weight_decay > 0 && _adamw_mode);
+    using M = ds_master_precision_t;
     using G = ds_grad_precision_t;
     using S = ds_state_precision_t;
     using H = ds_store_precision_t;
     if (unscale_grads && decay_grad) {
-        Step_AVX_HalfGrad_Loop<span, G, S, H, true, true, false, store_mode>(new_rounded_size,
-                                                                             _params_fp32,
-                                                                             grads_half,
-                                                                             _exp_avg,
-                                                                             _exp_avg_sq,
-                                                                             half_params,
-                                                                             combined_scale,
-                                                                             serial);
+        Step_AVX_HalfGrad_Loop<span, M, G, S, H, true, true, false, store_mode>(new_rounded_size,
+                                                                                _params,
+                                                                                grads_half,
+                                                                                _exp_avg,
+                                                                                _exp_avg_sq,
+                                                                                half_params,
+                                                                                combined_scale,
+                                                                                serial);
     } else if (unscale_grads && decay_param) {
-        Step_AVX_HalfGrad_Loop<span, G, S, H, true, false, true, store_mode>(new_rounded_size,
-                                                                             _params_fp32,
-                                                                             grads_half,
-                                                                             _exp_avg,
-                                                                             _exp_avg_sq,
-                                                                             half_params,
-                                                                             combined_scale,
-                                                                             serial);
+        Step_AVX_HalfGrad_Loop<span, M, G, S, H, true, false, true, store_mode>(new_rounded_size,
+                                                                                _params,
+                                                                                grads_half,
+                                                                                _exp_avg,
+                                                                                _exp_avg_sq,
+                                                                                half_params,
+                                                                                combined_scale,
+                                                                                serial);
     } else if (unscale_grads) {
-        Step_AVX_HalfGrad_Loop<span, G, S, H, true, false, false, store_mode>(new_rounded_size,
-                                                                              _params_fp32,
-                                                                              grads_half,
-                                                                              _exp_avg,
-                                                                              _exp_avg_sq,
-                                                                              half_params,
-                                                                              combined_scale,
-                                                                              serial);
+        Step_AVX_HalfGrad_Loop<span, M, G, S, H, true, false, false, store_mode>(new_rounded_size,
+                                                                                 _params,
+                                                                                 grads_half,
+                                                                                 _exp_avg,
+                                                                                 _exp_avg_sq,
+                                                                                 half_params,
+                                                                                 combined_scale,
+                                                                                 serial);
     } else if (decay_grad) {
-        Step_AVX_HalfGrad_Loop<span, G, S, H, false, true, false, store_mode>(new_rounded_size,
-                                                                              _params_fp32,
-                                                                              grads_half,
-                                                                              _exp_avg,
-                                                                              _exp_avg_sq,
-                                                                              half_params,
-                                                                              combined_scale,
-                                                                              serial);
+        Step_AVX_HalfGrad_Loop<span, M, G, S, H, false, true, false, store_mode>(new_rounded_size,
+                                                                                 _params,
+                                                                                 grads_half,
+                                                                                 _exp_avg,
+                                                                                 _exp_avg_sq,
+                                                                                 half_params,
+                                                                                 combined_scale,
+                                                                                 serial);
     } else if (decay_param) {
-        Step_AVX_HalfGrad_Loop<span, G, S, H, false, false, true, store_mode>(new_rounded_size,
-                                                                              _params_fp32,
-                                                                              grads_half,
-                                                                              _exp_avg,
-                                                                              _exp_avg_sq,
-                                                                              half_params,
-                                                                              combined_scale,
-                                                                              serial);
+        Step_AVX_HalfGrad_Loop<span, M, G, S, H, false, false, true, store_mode>(new_rounded_size,
+                                                                                 _params,
+                                                                                 grads_half,
+                                                                                 _exp_avg,
+                                                                                 _exp_avg_sq,
+                                                                                 half_params,
+                                                                                 combined_scale,
+                                                                                 serial);
     } else {
-        Step_AVX_HalfGrad_Loop<span, G, S, H, false, false, false, store_mode>(new_rounded_size,
-                                                                               _params_fp32,
-                                                                               grads_half,
-                                                                               _exp_avg,
-                                                                               _exp_avg_sq,
-                                                                               half_params,
-                                                                               combined_scale,
-                                                                               serial);
+        Step_AVX_HalfGrad_Loop<span, M, G, S, H, false, false, false, store_mode>(new_rounded_size,
+                                                                                  _params,
+                                                                                  grads_half,
+                                                                                  _exp_avg,
+                                                                                  _exp_avg_sq,
+                                                                                  half_params,
+                                                                                  combined_scale,
+                                                                                  serial);
     }
 
     *rounded_size = new_rounded_size;
@@ -364,6 +380,7 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
 
 // Template flags eliminate per-element branches from each specialized loop.
 template <int span,
+          typename ds_master_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t,
           typename ds_store_precision_t,
@@ -372,7 +389,7 @@ template <int span,
           bool decay_param,
           int store_mode>
 void Reflow_Adam_Optimizer::Step_AVX_HalfGrad_Loop(size_t rounded_size,
-                                                   float* _params_fp32,
+                                                   ds_master_precision_t* _params,
                                                    ds_grad_precision_t* grads_half,
                                                    ds_state_precision_t* _exp_avg,
                                                    ds_state_precision_t* _exp_avg_sq,
@@ -423,7 +440,7 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad_Loop(size_t rounded_size,
         AVX_Data variance_4[span];
         reflow_simd_load<span>(variance_4, _exp_avg_sq + i);
         AVX_Data param_4[span];
-        reflow_simd_load<span>(param_4, _params_fp32 + i);
+        reflow_simd_load<span>(param_4, _params + i);
 
         if (decay_grad) { simd_fma<span>(grad_4, param_4, weight_decay4, grad_4); }
         simd_mul<span>(momentum_4, momentum_4, betta1_4);
@@ -442,7 +459,7 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad_Loop(size_t rounded_size,
             reflow_simd_store_ready<span>(half_params + i, param_4, stream_output);
         }
         if constexpr (store_state) {
-            reflow_simd_store<span>(_params_fp32 + i, param_4);
+            reflow_simd_store<span>(_params + i, param_4);
             reflow_simd_store<span>(_exp_avg + i, momentum_4);
             reflow_simd_store<span>(_exp_avg_sq + i, variance_4);
         }
@@ -450,11 +467,12 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad_Loop(size_t rounded_size,
 }
 
 template <int span,
+          typename ds_master_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t,
           typename ds_store_precision_t>
 void Reflow_Adam_Optimizer::Rescale_AVX_HalfGrad(size_t* rounded_size,
-                                                 float* _params_fp32,
+                                                 ds_master_precision_t* _params,
                                                  ds_grad_precision_t* grads_half,
                                                  ds_state_precision_t* _exp_avg,
                                                  ds_state_precision_t* _exp_avg_sq,
@@ -496,7 +514,7 @@ void Reflow_Adam_Optimizer::Rescale_AVX_HalfGrad(size_t* rounded_size,
             AVX_Data variance_4[span];
             reflow_simd_load<span>(variance_4, _exp_avg_sq + i);
             AVX_Data param_4[span];
-            reflow_simd_load<span>(param_4, _params_fp32 + i);
+            reflow_simd_load<span>(param_4, _params + i);
 
             // Undo the Adam update of the committed step. For AdamW this leaves the decayed
             // param; for Adam, the param of before the step.
@@ -528,7 +546,7 @@ void Reflow_Adam_Optimizer::Rescale_AVX_HalfGrad(size_t* rounded_size,
             simd_div<span>(update_4, momentum_4, update_4);
             simd_fma<span>(param_4, update_4, step_size_4, param_4);
 
-            reflow_simd_store<span>(_params_fp32 + i, param_4);
+            reflow_simd_store<span>(_params + i, param_4);
             reflow_simd_store<span>(_exp_avg + i, momentum_4);
             reflow_simd_store<span>(_exp_avg_sq + i, variance_4);
             reflow_simd_store_ready<span>(half_params + i, param_4, stream_output);
@@ -537,9 +555,12 @@ void Reflow_Adam_Optimizer::Rescale_AVX_HalfGrad(size_t* rounded_size,
     *rounded_size = new_rounded_size;
 }
 
-template <int span, typename ds_grad_precision_t, typename ds_state_precision_t>
+template <int span,
+          typename ds_master_precision_t,
+          typename ds_grad_precision_t,
+          typename ds_state_precision_t>
 void Reflow_Adam_Optimizer::Rollback_AVX_HalfGrad(size_t* rounded_size,
-                                                  float* _params_fp32,
+                                                  ds_master_precision_t* _params,
                                                   ds_grad_precision_t* grads_half,
                                                   ds_state_precision_t* _exp_avg,
                                                   ds_state_precision_t* _exp_avg_sq,
@@ -581,7 +602,7 @@ void Reflow_Adam_Optimizer::Rollback_AVX_HalfGrad(size_t* rounded_size,
             AVX_Data variance_4[span];
             reflow_simd_load<span>(variance_4, _exp_avg_sq + i);
             AVX_Data param_4[span];
-            reflow_simd_load<span>(param_4, _params_fp32 + i);
+            reflow_simd_load<span>(param_4, _params + i);
 
             AVX_Data update_4[span];
             simd_sqrt<span>(update_4, variance_4);
@@ -599,7 +620,7 @@ void Reflow_Adam_Optimizer::Rollback_AVX_HalfGrad(size_t* rounded_size,
             simd_mul<span>(variance_4, variance_4, inv_betta2_4);
             reflow_simd_clamp_nonnegative<span>(variance_4);
 
-            reflow_simd_store<span>(_params_fp32 + i, param_4);
+            reflow_simd_store<span>(_params + i, param_4);
             reflow_simd_store<span>(_exp_avg + i, momentum_4);
             reflow_simd_store<span>(_exp_avg_sq + i, variance_4);
         });
@@ -609,11 +630,12 @@ void Reflow_Adam_Optimizer::Rollback_AVX_HalfGrad(size_t* rounded_size,
 
 #endif
 
-template <typename ds_store_precision_t,
+template <typename ds_master_precision_t,
+          typename ds_store_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t,
           int store_mode>
-void Reflow_Adam_Optimizer::Step_Pass_HalfGrad(float* _params_fp32,
+void Reflow_Adam_Optimizer::Step_Pass_HalfGrad(ds_master_precision_t* _params,
                                                ds_grad_precision_t* grads_half,
                                                ds_state_precision_t* _exp_avg,
                                                ds_state_precision_t* _exp_avg_sq,
@@ -626,6 +648,7 @@ void Reflow_Adam_Optimizer::Step_Pass_HalfGrad(float* _params_fp32,
     constexpr bool store_state = store_mode != kReflowStoreHalf;
     size_t rounded_size = 0;
 #if defined(__AVX512__) or defined(__AVX256__)
+    using M = ds_master_precision_t;
     using G = ds_grad_precision_t;
     using S = ds_state_precision_t;
     using H = ds_store_precision_t;
@@ -633,39 +656,39 @@ void Reflow_Adam_Optimizer::Step_Pass_HalfGrad(float* _params_fp32,
     auto tail_output = [&](size_t offset) -> H* {
         return half_params ? half_params + offset : nullptr;
     };
-    Step_AVX_HalfGrad<8, G, S, H, store_mode>(&rounded_size,
-                                              _params_fp32,
-                                              grads_half,
-                                              _exp_avg,
-                                              _exp_avg_sq,
-                                              _param_size,
-                                              half_params,
-                                              combined_scale,
-                                              serial);
+    Step_AVX_HalfGrad<8, M, G, S, H, store_mode>(&rounded_size,
+                                                 _params,
+                                                 grads_half,
+                                                 _exp_avg,
+                                                 _exp_avg_sq,
+                                                 _param_size,
+                                                 half_params,
+                                                 combined_scale,
+                                                 serial);
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Step_AVX_HalfGrad<4, G, S, H, store_mode>(&tail_rounded_size,
-                                                  _params_fp32 + rounded_size,
-                                                  grads_half + rounded_size,
-                                                  _exp_avg + rounded_size,
-                                                  _exp_avg_sq + rounded_size,
-                                                  _param_size - rounded_size,
-                                                  tail_output(rounded_size),
-                                                  combined_scale,
-                                                  serial);
+        Step_AVX_HalfGrad<4, M, G, S, H, store_mode>(&tail_rounded_size,
+                                                     _params + rounded_size,
+                                                     grads_half + rounded_size,
+                                                     _exp_avg + rounded_size,
+                                                     _exp_avg_sq + rounded_size,
+                                                     _param_size - rounded_size,
+                                                     tail_output(rounded_size),
+                                                     combined_scale,
+                                                     serial);
         rounded_size += tail_rounded_size;
     }
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Step_AVX_HalfGrad<1, G, S, H, store_mode>(&tail_rounded_size,
-                                                  _params_fp32 + rounded_size,
-                                                  grads_half + rounded_size,
-                                                  _exp_avg + rounded_size,
-                                                  _exp_avg_sq + rounded_size,
-                                                  _param_size - rounded_size,
-                                                  tail_output(rounded_size),
-                                                  combined_scale,
-                                                  serial);
+        Step_AVX_HalfGrad<1, M, G, S, H, store_mode>(&tail_rounded_size,
+                                                     _params + rounded_size,
+                                                     grads_half + rounded_size,
+                                                     _exp_avg + rounded_size,
+                                                     _exp_avg_sq + rounded_size,
+                                                     _param_size - rounded_size,
+                                                     tail_output(rounded_size),
+                                                     combined_scale,
+                                                     serial);
         rounded_size += tail_rounded_size;
     }
 #endif
@@ -686,7 +709,7 @@ void Reflow_Adam_Optimizer::Step_Pass_HalfGrad(float* _params_fp32,
             reflow_ready_loop(offset - t, 1, serial, false, [&](size_t index) {
                 const size_t k = t + index;
                 float grad = static_cast<float>(grads_half[k]) * unscale_factor;
-                float param = _params_fp32[k];
+                float param = static_cast<float>(_params[k]);
                 float momentum = static_cast<float>(_exp_avg[k]);
                 float variance = static_cast<float>(_exp_avg_sq[k]);
 
@@ -706,7 +729,7 @@ void Reflow_Adam_Optimizer::Step_Pass_HalfGrad(float* _params_fp32,
 
                 if constexpr (store_half) { half_params[k] = ds_store_precision_t(param); }
                 if constexpr (store_state) {
-                    _params_fp32[k] = param;
+                    _params[k] = static_cast<ds_master_precision_t>(param);
                     _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
                     _exp_avg_sq[k] = static_cast<ds_state_precision_t>(variance);
                 }

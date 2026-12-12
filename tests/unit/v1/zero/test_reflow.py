@@ -3181,7 +3181,7 @@ def fused_adam(native_adam, request):
 
 class TestReflowFusedCommitKernels:
 
-    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
     @pytest.mark.parametrize("maximize", [False, True])
     def test_fused_commit_matches_ready_then_persist(self, fused_adam, dtype, maximize):
         native, args = fused_adam
@@ -3227,17 +3227,18 @@ class TestReflowFusedCommitKernels:
             assert torch.equal(got[committed], want[committed])
             assert torch.equal(got[~committed], before[~committed])
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
     @pytest.mark.parametrize("maximize", [False, True])
-    def test_rescale_moves_a_committed_step_to_the_new_scale(self, fused_adam, maximize):
+    def test_rescale_moves_a_committed_step_to_the_new_scale(self, fused_adam, dtype, maximize):
         native, args = fused_adam
         size, old_scale, new_scale = 70001, 0.5, 2.0
-        master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+        master, grad, momentum, variance = fused_kernel_inputs(size, dtype)
         fresh = [tensor.clone() for tensor in (master, momentum, variance)]
-        fresh_out = torch.empty(size, dtype=torch.bfloat16)
+        fresh_out = torch.empty(size, dtype=dtype)
         native.reflow_adam_fused_step_halfgrad(*args, fresh[0], grad, fresh[1], fresh[2], fresh_out, new_scale,
                                                maximize, native.CommitLog(), 0)
 
-        out = torch.empty(size, dtype=torch.bfloat16)
+        out = torch.empty(size, dtype=dtype)
         native.reflow_adam_fused_step_halfgrad(*args, master, grad, momentum, variance, out, old_scale, maximize,
                                                native.CommitLog(), 0)
         native.reflow_adam_rescale_halfgrad(*args, master, grad, momentum, variance, out, old_scale, new_scale,
@@ -3246,18 +3247,66 @@ class TestReflowFusedCommitKernels:
             torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(out.float(), fresh_out.float(), rtol=1e-2, atol=1e-3)
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
     @pytest.mark.parametrize("maximize", [False, True])
-    def test_rollback_restores_the_state_before_a_committed_step(self, fused_adam, maximize):
+    def test_rollback_restores_the_state_before_a_committed_step(self, fused_adam, dtype, maximize):
         native, args = fused_adam
         size, scale = 70001, 0.5
-        master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+        master, grad, momentum, variance = fused_kernel_inputs(size, dtype)
         original = [tensor.clone() for tensor in (master, momentum, variance)]
-        out = torch.empty(size, dtype=torch.bfloat16)
+        out = torch.empty(size, dtype=dtype)
         native.reflow_adam_fused_step_halfgrad(*args, master, grad, momentum, variance, out, scale, maximize,
                                                native.CommitLog(), 0)
         native.reflow_adam_rollback_halfgrad(*args, master, grad, momentum, variance, scale, maximize)
         for got, want in zip((master, momentum, variance), original):
             torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+    def test_fp32_gradients_take_the_arithmetic_of_promoted_half_gradients(self, fused_adam):
+        """The same gradient values as BF16 and as FP32 give the same master and moments, and the FP32 Ready output
+        is the value the BF16 output rounds: the kernels promote a half gradient exactly, so an FP32 one changes
+        only the loads and the stores."""
+        native, args = fused_adam
+        size, scale = 70001, 0.5
+        master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+        half = [tensor.clone() for tensor in (master, momentum, variance)]
+        full = [tensor.clone() for tensor in (master, momentum, variance)]
+        half_out = torch.empty(size, dtype=torch.bfloat16)
+        full_out = torch.empty(size, dtype=torch.float32)
+        native.reflow_adam_fused_step_halfgrad(*args, half[0], grad, half[1], half[2], half_out, scale, False,
+                                               native.CommitLog(), 0)
+        native.reflow_adam_fused_step_halfgrad(*args, full[0], grad.float(), full[1], full[2], full_out, scale, False,
+                                               native.CommitLog(), 0)
+        assert torch.equal(full_out.to(torch.bfloat16), half_out)
+        for got, want in zip(full, half):
+            assert torch.equal(got, want)
+
+    @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+    def test_low_precision_master_rounds_the_fp32_master_result(self, fused_adam, state_dtype):
+        """BF16 weights that are their own master: the kernels compute in FP32 from the same values and round the
+        master on the store, so Ready gives the same weights and Persist the FP32-master result rounded to BF16."""
+        native, args = fused_adam
+        size, scale = 70001, 0.5
+        master, grad, momentum, variance = fused_kernel_inputs(size, torch.bfloat16)
+        momentum, variance = momentum.to(state_dtype), variance.to(state_dtype)
+        low = master.to(torch.bfloat16)
+        ready_ref, persisted_ref = two_pass_reference(native, args, grad, scale, False, low.float(), momentum.clone(),
+                                                      variance.clone(), torch.bfloat16)
+        low_state = [low, momentum.clone(), variance.clone()]
+        ready_out = torch.empty(size, dtype=torch.bfloat16)
+        native.reflow_adam_update_params_halfgrad(*args, low_state[0], grad, low_state[1], low_state[2], ready_out,
+                                                  scale, False, False)
+        assert torch.equal(ready_out, ready_ref)
+        native.reflow_adam_update_state_halfgrad(*args, low_state[0], grad, low_state[1], low_state[2], scale, False,
+                                                 False)
+        assert torch.equal(low_state[0], persisted_ref[0].to(torch.bfloat16))
+        for got, want in zip(low_state[1:], persisted_ref[1:]):
+            assert torch.equal(got, want)
+
+    def test_accumulate_adds_fp32_gradient_slots(self, native_adam):
+        dst, src = torch.randn(70001), torch.randn(70001)
+        expected = dst + src
+        native_adam.reflow_bf16_accumulate(dst, src)
+        assert torch.equal(dst, expected)
 
     def test_commit_log_merges_adjacent_spans_and_erases_undone_ones(self, native_adam):
         log = native_adam.CommitLog()

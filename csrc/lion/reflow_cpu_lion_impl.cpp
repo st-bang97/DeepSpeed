@@ -59,10 +59,11 @@ static unsigned int reflow_lion_resolve_omp_threads(int num_threads, unsigned in
 }
 
 // Half/BFloat16 gradient FP16/BF16-store path (params only, skips state).
-template <typename ds_store_precision_t,
+template <typename ds_master_precision_t,
+          typename ds_store_precision_t,
           typename ds_grad_precision_t,
           typename ds_state_precision_t>
-void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
+void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(ds_master_precision_t* _params,
                                                  ds_grad_precision_t* grads_half,
                                                  ds_state_precision_t* _exp_avg,
                                                  size_t _param_size,
@@ -71,37 +72,41 @@ void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
 {
     size_t rounded_size = 0;
 #if defined(__AVX512__) or defined(__AVX256__)
-    Step_AVX_FP16_HalfGrad<8, ds_store_precision_t, ds_grad_precision_t, ds_state_precision_t>(
-        &rounded_size,
-        _params_fp32,
-        grads_half,
-        _exp_avg,
-        _param_size,
-        half_params,
-        combined_scale);
+    Step_AVX_FP16_HalfGrad<8,
+                           ds_master_precision_t,
+                           ds_store_precision_t,
+                           ds_grad_precision_t,
+                           ds_state_precision_t>(
+        &rounded_size, _params, grads_half, _exp_avg, _param_size, half_params, combined_scale);
     // Narrow the SIMD span before handling the remaining scalar tail.
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Step_AVX_FP16_HalfGrad<4, ds_store_precision_t, ds_grad_precision_t, ds_state_precision_t>(
-            &tail_rounded_size,
-            _params_fp32 + rounded_size,
-            grads_half + rounded_size,
-            _exp_avg + rounded_size,
-            _param_size - rounded_size,
-            half_params + rounded_size,
-            combined_scale);
+        Step_AVX_FP16_HalfGrad<4,
+                               ds_master_precision_t,
+                               ds_store_precision_t,
+                               ds_grad_precision_t,
+                               ds_state_precision_t>(&tail_rounded_size,
+                                                     _params + rounded_size,
+                                                     grads_half + rounded_size,
+                                                     _exp_avg + rounded_size,
+                                                     _param_size - rounded_size,
+                                                     half_params + rounded_size,
+                                                     combined_scale);
         rounded_size += tail_rounded_size;
     }
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Step_AVX_FP16_HalfGrad<1, ds_store_precision_t, ds_grad_precision_t, ds_state_precision_t>(
-            &tail_rounded_size,
-            _params_fp32 + rounded_size,
-            grads_half + rounded_size,
-            _exp_avg + rounded_size,
-            _param_size - rounded_size,
-            half_params + rounded_size,
-            combined_scale);
+        Step_AVX_FP16_HalfGrad<1,
+                               ds_master_precision_t,
+                               ds_store_precision_t,
+                               ds_grad_precision_t,
+                               ds_state_precision_t>(&tail_rounded_size,
+                                                     _params + rounded_size,
+                                                     grads_half + rounded_size,
+                                                     _exp_avg + rounded_size,
+                                                     _param_size - rounded_size,
+                                                     half_params + rounded_size,
+                                                     combined_scale);
         rounded_size += tail_rounded_size;
     }
 #endif
@@ -118,7 +123,7 @@ void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
             reflow_ready_loop(offset - t, 1, single_ready_writer, false, [&](size_t index) {
                 const size_t k = t + index;
                 float grad = static_cast<float>(grads_half[k]) * unscale_factor;
-                float param = _params_fp32[k];
+                float param = static_cast<float>(_params[k]);
                 float momentum = static_cast<float>(_exp_avg[k]);
                 float tmp = momentum * _betta1;
                 tmp = grad * betta1_minus1 + tmp;
@@ -136,8 +141,10 @@ void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
 }
 
 // Half/BFloat16 gradient params (FP32 master) + state commit.
-template <typename ds_grad_precision_t, typename ds_state_precision_t>
-void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
+template <typename ds_master_precision_t,
+          typename ds_grad_precision_t,
+          typename ds_state_precision_t>
+void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(ds_master_precision_t* _params,
                                                   ds_grad_precision_t* grads_half,
                                                   ds_state_precision_t* _exp_avg,
                                                   size_t _param_size,
@@ -145,26 +152,28 @@ void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
 {
     size_t rounded_size = 0;
 #if defined(__AVX512__) or defined(__AVX256__)
-    Step_AVX_HalfGrad<8, ds_grad_precision_t, ds_state_precision_t>(
-        &rounded_size, _params_fp32, grads_half, _exp_avg, _param_size, combined_scale);
+    Step_AVX_HalfGrad<8, ds_master_precision_t, ds_grad_precision_t, ds_state_precision_t>(
+        &rounded_size, _params, grads_half, _exp_avg, _param_size, combined_scale);
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Step_AVX_HalfGrad<4, ds_grad_precision_t, ds_state_precision_t>(&tail_rounded_size,
-                                                                        _params_fp32 + rounded_size,
-                                                                        grads_half + rounded_size,
-                                                                        _exp_avg + rounded_size,
-                                                                        _param_size - rounded_size,
-                                                                        combined_scale);
+        Step_AVX_HalfGrad<4, ds_master_precision_t, ds_grad_precision_t, ds_state_precision_t>(
+            &tail_rounded_size,
+            _params + rounded_size,
+            grads_half + rounded_size,
+            _exp_avg + rounded_size,
+            _param_size - rounded_size,
+            combined_scale);
         rounded_size += tail_rounded_size;
     }
     if (_param_size > rounded_size) {
         size_t tail_rounded_size = 0;
-        Step_AVX_HalfGrad<1, ds_grad_precision_t, ds_state_precision_t>(&tail_rounded_size,
-                                                                        _params_fp32 + rounded_size,
-                                                                        grads_half + rounded_size,
-                                                                        _exp_avg + rounded_size,
-                                                                        _param_size - rounded_size,
-                                                                        combined_scale);
+        Step_AVX_HalfGrad<1, ds_master_precision_t, ds_grad_precision_t, ds_state_precision_t>(
+            &tail_rounded_size,
+            _params + rounded_size,
+            grads_half + rounded_size,
+            _exp_avg + rounded_size,
+            _param_size - rounded_size,
+            combined_scale);
         rounded_size += tail_rounded_size;
     }
 #endif
@@ -184,7 +193,7 @@ void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
             reflow_ready_loop(offset - t, 1, false, false, [&](size_t index) {
                 const size_t k = t + index;
                 float grad = static_cast<float>(grads_half[k]) * unscale_factor;
-                float param = _params_fp32[k];
+                float param = static_cast<float>(_params[k]);
                 float momentum = static_cast<float>(_exp_avg[k]);
                 float tmp = momentum * _betta1;
                 tmp = grad * betta1_minus1 + tmp;
@@ -197,7 +206,7 @@ void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
                 momentum = momentum * _betta2;
                 momentum = grad * betta2_minus1 + momentum;
 
-                _params_fp32[k] = param;
+                _params[k] = static_cast<ds_master_precision_t>(param);
                 _exp_avg[k] = static_cast<ds_state_precision_t>(momentum);
             });
         }
@@ -294,22 +303,23 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
     unsigned int reflow_total_cpus = reflow_lion_get_available_cpu_count();
     unsigned int reflow_max_omp_threads =
         reflow_lion_resolve_omp_threads(worker_opt.get_num_threads(), reflow_total_cpus);
-    auto dispatch = [&](auto half, auto state) {
+    auto dispatch = [&](auto master, auto half, auto state) {
+        using Master = decltype(master);
         using Half = decltype(half);
         using State = decltype(state);
-        auto* params = params_c.data_ptr<float>();
+        auto* params = params_c.data_ptr<Master>();
         auto* grad = grads_c.data_ptr<Half>();
         auto* momentum = exp_avg_c.data_ptr<State>();
 
         auto* output = half_params_c.data_ptr<Half>();
         worker_opt.single_ready_writer = work != nullptr;
         auto kernel = [=](size_t start, size_t size) mutable {
-            worker_opt.Step_8_FP16_HalfGrad<Half, Half, State>(params + start,
-                                                               grad + start,
-                                                               momentum + start,
-                                                               size,
-                                                               output + start,
-                                                               combined_scale);
+            worker_opt.Step_8_FP16_HalfGrad<Master, Half, Half, State>(params + start,
+                                                                       grad + start,
+                                                                       momentum + start,
+                                                                       size,
+                                                                       output + start,
+                                                                       combined_scale);
         };
         reflow_run_or_defer(work,
                             destination_offset,
@@ -320,10 +330,11 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
                             ready_event,
                             param_size);
     };
-    reflow_dispatch_half_state("reflow_ds_lion_step_params_halfgrad",
-                               grads_c.scalar_type(),
-                               exp_avg_c.scalar_type(),
-                               dispatch);
+    reflow_dispatch_types("reflow_ds_lion_step_params_halfgrad",
+                          params_c.scalar_type(),
+                          grads_c.scalar_type(),
+                          exp_avg_c.scalar_type(),
+                          dispatch);
     return 0;
 }
 
@@ -358,58 +369,34 @@ int reflow_ds_lion_state_step_halfgrad(int optimizer_id,
         return 0;
     }
 
-    c10::ScalarType param_type = at::typeMetaToScalarType(params_c.options().dtype());
-    c10::ScalarType grad_type = at::typeMetaToScalarType(grads_c.options().dtype());
-    c10::ScalarType state_type = at::typeMetaToScalarType(exp_avg_c.options().dtype());
-
-    if (param_type != torch::kFloat32) {
+    try {
+        reflow_check_halfgrad_types(
+            "reflow_ds_lion_state_step_halfgrad", params_c, grads_c, nullptr);
+        std::shared_ptr<Reflow_Lion_Optimizer> opt =
+            s_reflow_lion_optimizers[optimizer_id].state_opt;
+        if (!skip_increment_step) {
+            opt->IncrementStep(step, beta1, beta2);
+            opt->update_state(lr, weight_decay);
+        }
+        // state_opt keeps its default skip-store flags (false, false) -> commits master + momentum.
+        auto dispatch = [&](auto master, auto half, auto state) {
+            using Master = decltype(master);
+            using Half = decltype(half);
+            using State = decltype(state);
+            opt->Step_8_State_HalfGrad<Master, Half, State>(params_c.data_ptr<Master>(),
+                                                            grads_c.data_ptr<Half>(),
+                                                            exp_avg_c.data_ptr<State>(),
+                                                            param_size,
+                                                            combined_scale);
+        };
+        reflow_dispatch_types("reflow_ds_lion_state_step_halfgrad",
+                              params_c.scalar_type(),
+                              grads_c.scalar_type(),
+                              exp_avg_c.scalar_type(),
+                              dispatch);
+    } catch (...) {
         omp_set_num_threads(original_num_threads);
-        throw std::runtime_error("reflow_ds_lion_state_step_halfgrad expects FP32 params tensor");
-    }
-    if (grad_type != torch::kFloat16 && grad_type != torch::kBFloat16) {
-        omp_set_num_threads(original_num_threads);
-        throw std::runtime_error(
-            "reflow_ds_lion_state_step_halfgrad expects FP16 or BF16 gradient tensor");
-    }
-
-    std::shared_ptr<Reflow_Lion_Optimizer> opt = s_reflow_lion_optimizers[optimizer_id].state_opt;
-    if (!skip_increment_step) {
-        opt->IncrementStep(step, beta1, beta2);
-        opt->update_state(lr, weight_decay);
-    }
-    // state_opt keeps its default skip-store flags (false, false) -> commits master + momentum.
-#if defined(__AVX512__) or defined(__AVX256__)
-    if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
-        opt->Step_8_State_HalfGrad<c10::Half, float>(params_c.data_ptr<float>(),
-                                                     grads_c.data_ptr<c10::Half>(),
-                                                     exp_avg_c.data_ptr<float>(),
-                                                     param_size,
-                                                     combined_scale);
-    } else if (grad_type == torch::kFloat16 && state_type == torch::kFloat16) {
-        opt->Step_8_State_HalfGrad<c10::Half, c10::Half>(params_c.data_ptr<float>(),
-                                                         grads_c.data_ptr<c10::Half>(),
-                                                         exp_avg_c.data_ptr<c10::Half>(),
-                                                         param_size,
-                                                         combined_scale);
-    } else if (grad_type == torch::kBFloat16 && state_type == torch::kFloat32) {
-        opt->Step_8_State_HalfGrad<c10::BFloat16, float>(params_c.data_ptr<float>(),
-                                                         grads_c.data_ptr<c10::BFloat16>(),
-                                                         exp_avg_c.data_ptr<float>(),
-                                                         param_size,
-                                                         combined_scale);
-    } else if (grad_type == torch::kBFloat16 && state_type == torch::kBFloat16) {
-        opt->Step_8_State_HalfGrad<c10::BFloat16, c10::BFloat16>(
-            params_c.data_ptr<float>(),
-            grads_c.data_ptr<c10::BFloat16>(),
-            exp_avg_c.data_ptr<c10::BFloat16>(),
-            param_size,
-            combined_scale);
-    } else
-#endif
-    {
-        omp_set_num_threads(original_num_threads);
-        throw std::runtime_error(
-            "reflow_ds_lion_state_step_halfgrad: unsupported combination of grad/state dtypes");
+        throw;
     }
     omp_set_num_threads(original_num_threads);
     return 0;
