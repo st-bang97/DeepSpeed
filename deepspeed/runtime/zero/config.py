@@ -439,6 +439,13 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
             # Reflow runs the optimizer on CPU. device='cpu' keeps its state in CPU memory; device='nvme'
             # additionally swaps that state per subgroup around the CPU step.
             raise ValueError("Reflow requires optimizer offload with device 'cpu' or 'nvme'.")
+        if offload_config.ratio != 1.0 and (offload_config.device == OffloadDeviceEnum.nvme or
+                                            (self.offload_param is not None
+                                             and self.offload_param.device == OffloadDeviceEnum.nvme)):
+            # The sub-groups kept on the device step with torch Adam from a device gradient slot; an NVMe-swapped
+            # master or parameter partition has neither.
+            raise ValueError("Reflow keeps the sub-groups of offload_optimizer.ratio < 1 on the device with CPU "
+                             "offload only; with NVMe optimizer or parameter offload set the ratio to 1.0.")
         if self.zenflow is not None:
             raise ValueError("Reflow is not compatible with ZenFlow; enable only one of them.")
         if offload_config.super_offload:

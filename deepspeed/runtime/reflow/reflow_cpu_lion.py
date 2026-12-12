@@ -39,6 +39,7 @@ _CPU_DEVICE = torch.device('cpu')
 
 class ReflowCPULion(DeepSpeedCPULion):
     optimizer_id = 0
+    fused_commit_supported = False
 
     def __init__(self,
                  model_params,

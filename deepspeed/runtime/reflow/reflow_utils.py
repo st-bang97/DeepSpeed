@@ -11,6 +11,7 @@ optimizer itself.
 
 import os
 import socket
+from typing import NamedTuple, Optional
 
 import psutil
 
@@ -114,14 +115,17 @@ def gpu_pci_id(device_index):
         return -1
 
 
-def resolve_gpu_numa_assignment(local_rank, local_world_size):
-    """Where this rank's GPU sits among the job's GPUs on this host.
+class GpuNumaAssignment(NamedTuple):
+    """Where this rank's GPU sits among the job's GPUs on this host; a field is None when it cannot be derived."""
+    gpu_node: Optional[int] = None  # the NUMA node of this rank's GPU, from the PCIe topology
+    gpus_on_node: Optional[int] = None  # how many of the job's GPUs on this host share that node
+    position_on_node: Optional[int] = None  # this GPU's index among them, by PCI id
+    host_ranks: Optional[int] = None  # how many ranks the job runs on this host
+    host_position: Optional[int] = None  # this rank's index among them, ordered by GPU node and PCI id
 
-    Returns ``(gpu_node, gpus_on_node, position_on_node, host_ranks, host_position)``: the NUMA node of this
-    rank's GPU (from the PCIe topology), how many of the job's GPUs on this host share that node and this GPU's
-    index among them, and how many ranks the job runs on this host and this rank's index among them when they
-    are ordered by GPU node and PCI id. The first three are ``None`` when the topology cannot be read, the last
-    two when the rank count cannot be derived.
+
+def resolve_gpu_numa_assignment(local_rank, local_world_size):
+    """Where this rank's GPU sits among the job's GPUs on this host, as a ``GpuNumaAssignment``.
 
     Preferred path: when distributed is initialized, every participating rank exchanges
     (host, gpu-pci-id, gpu-numa-node), so a host's cores are divided only among the job's GPUs on that host -
@@ -162,17 +166,17 @@ def resolve_gpu_numa_assignment(local_rank, local_world_size):
         host_ranks = len(peers)
         host_position = [index for _, _, index in peers].index(dist.get_rank())
         if my_node < 0 or my_pci < 0:
-            return None, None, None, host_ranks, host_position
+            return GpuNumaAssignment(host_ranks=host_ranks, host_position=host_position)
         # Only this host's GPUs on my NUMA node, ordered by PCI id for a stable split.
         same = sorted(pci for h, pci, node in rows if h == host_id and node == my_node and pci >= 0)
         if my_pci in same:
-            return my_node, len(same), same.index(my_pci), host_ranks, host_position
-        return my_node, None, None, host_ranks, host_position
+            return GpuNumaAssignment(my_node, len(same), same.index(my_pci), host_ranks, host_position)
+        return GpuNumaAssignment(gpu_node=my_node, host_ranks=host_ranks, host_position=host_position)
     # Single-process (non-distributed) fallback: no collective here, so an early return is safe.
     # Derive co-location from the locally-visible job GPUs.
     try:
         if not get_accelerator().is_available():
-            return None, None, None, None, None
+            return GpuNumaAssignment()
         try:
             my_dev = get_accelerator().current_device()
         except Exception:
@@ -189,12 +193,23 @@ def resolve_gpu_numa_assignment(local_rank, local_world_size):
             if my_node >= 0 and all(node_id >= 0 for node_id in rank_to_node.values()):
                 co_located = sorted(r for r, node_id in rank_to_node.items() if node_id == my_node)
                 if local_rank in co_located:
-                    return my_node, len(co_located), co_located.index(local_rank), host_ranks, host_position
+                    return GpuNumaAssignment(my_node, len(co_located), co_located.index(local_rank), host_ranks,
+                                             host_position)
         if my_node < 0:
-            return None, None, None, host_ranks, host_position
-        return my_node, None, None, host_ranks, host_position
+            return GpuNumaAssignment(host_ranks=host_ranks, host_position=host_position)
+        return GpuNumaAssignment(gpu_node=my_node, host_ranks=host_ranks, host_position=host_position)
     except Exception:
-        return None, None, None, None, None
+        return GpuNumaAssignment()
+
+
+def equal_share(items, count, position):
+    """The ``position``-th of ``count`` equal shares of ``items``, the first ``len(items) % count`` shares one item
+    longer. With more shares than items a share would be empty; it gets the item at its position instead, so every
+    position gets one."""
+    base, remainder = divmod(len(items), count)
+    start = position * base + min(position, remainder)
+    share = items[start:start + base + (position < remainder)]
+    return share if share else [items[position % len(items)]]
 
 
 def divide_host_cores(node_cores_by_id, count, position, physical=False):
@@ -209,10 +224,7 @@ def divide_host_cores(node_cores_by_id, count, position, physical=False):
         return host
     if physical:
         return partition_physical_cpus(host, count, position)
-    base, remainder = divmod(len(host), count)
-    start = position * base + min(position, remainder)
-    share = host[start:start + base + (position < remainder)]
-    return share or [host[position % len(host)]]
+    return equal_share(host, count, position)
 
 
 def physical_cpu_groups(cpus):
@@ -233,13 +245,7 @@ def physical_cpu_groups(cpus):
 
 def partition_physical_cpus(cpus, ranks, position):
     """Assign whole physical cores, sharing only when there are fewer cores than ranks."""
-    groups = physical_cpu_groups(cpus)
-    if len(groups) < ranks:
-        return list(groups[position % len(groups)])
-    base, remainder = divmod(len(groups), ranks)
-    start = position * base + min(position, remainder)
-    count = base + (position < remainder)
-    return [cpu for group in groups[start:start + count] for cpu in group]
+    return [cpu for group in equal_share(physical_cpu_groups(cpus), ranks, position) for cpu in group]
 
 
 def split_cpu_worker_cores(rank_cores,
@@ -294,17 +300,11 @@ def heuristic_rank_cores(numa_nodes, local_rank, local_world_size, physical=Fals
     pos = local_rank // n_nodes
     if physical:
         return partition_physical_cpus(node, ranks_per_node, pos)
-    if ranks_per_node <= len(node):
-        # Common case: enough cores to give each co-located rank a contiguous chunk.
-        base, remainder = divmod(len(node), ranks_per_node)
-        start = pos * base + min(pos, remainder)
-        count = base + (pos < remainder)
-        return node[start:start + count]
-    # More ranks than cores requires sharing at least one CPU between ranks.
-    if local_rank == 0:
+    if ranks_per_node > len(node) and local_rank == 0:
+        # More ranks than cores requires sharing at least one CPU between ranks.
         logger.warning(f"Reflow NUMA affinity hint: {ranks_per_node} co-located ranks but only "
                        f"{len(node)} cores on this NUMA node; cores cannot be split disjointly.")
-    return [node[pos % len(node)]]
+    return equal_share(node, ranks_per_node, pos)
 
 
 def _isolate_rank_cpu_sets(rank_cores, main_thread_core_type, worker_core_type, pin_main_thread):
@@ -347,14 +347,8 @@ def _isolate_rank_cpu_sets(rank_cores, main_thread_core_type, worker_core_type, 
             shared_units = layout["units"]
             if any(layouts[peer]["units"] != shared_units for peer in peers):
                 raise ValueError("Reflow ranks sharing CPU affinity must use the same CPU placement type.")
-            base, remainder = divmod(len(shared_units), len(peers))
             for position, peer in enumerate(peers):
-                start = position * base + min(position, remainder)
-                count = base + (position < remainder)
-                if count == 0:
-                    assignments[peer] = list(shared_units[position % len(shared_units)])
-                else:
-                    assignments[peer] = [cpu for unit in shared_units[start:start + count] for cpu in unit]
+                assignments[peer] = [cpu for unit in equal_share(shared_units, len(peers), position) for cpu in unit]
         else:
             for peer in peers:
                 assignments[peer] = layouts[peer]["cpus"]
@@ -404,8 +398,7 @@ def plan_cpu_core_layout(main_thread_cores,
     local_world_size = gpu_input_count()
     # Exchange topology before branching on local affinity so pinned and unpinned ranks
     # participate in the same collective. Pinned ranks can ignore the result.
-    gpu_node, gpu_n_on_node, gpu_pos, host_ranks, host_position = resolve_gpu_numa_assignment(
-        local_rank, local_world_size)
+    gpu = resolve_gpu_numa_assignment(local_rank, local_world_size)
 
     rank_cores = None
     if is_pinned:
@@ -413,6 +406,7 @@ def plan_cpu_core_layout(main_thread_cores,
         rank_cores = affinity
     elif node_cores_by_id and not bind_to_gpu_numa_node:
         # The launcher left the host to the ranks: each takes an equal share of it, node by node.
+        host_ranks, host_position = gpu.host_ranks, gpu.host_position
         if host_position is None:
             host_ranks, host_position = max(1, local_world_size or 1), max(0, local_rank)
         rank_cores = divide_host_cores(node_cores_by_id, host_ranks, host_position % host_ranks, physical)
@@ -420,20 +414,14 @@ def plan_cpu_core_layout(main_thread_cores,
         # Bind to the NUMA node this rank's GPU is physically attached to (read from the PCIe
         # topology), and split that node's cores evenly among the GPUs that share it. Fall back
         # to a positional guess only when the GPU->NUMA topology cannot be read.
-        my_node, n_on_node, my_pos = gpu_node, gpu_n_on_node, gpu_pos
+        my_node, n_on_node, my_pos = gpu.gpu_node, gpu.gpus_on_node, gpu.position_on_node
         if my_node is not None and my_node in node_cores_by_id:
             node_cores = node_cores_by_id[my_node]
             if n_on_node and n_on_node > 1 and my_pos is not None:
                 if physical:
                     rank_cores = partition_physical_cpus(node_cores, n_on_node, my_pos)
                 else:
-                    base, remainder = divmod(len(node_cores), n_on_node)
-                    start = my_pos * base + min(my_pos, remainder)
-                    count = base + (my_pos < remainder)
-                    if count:
-                        rank_cores = node_cores[start:start + count]
-                    else:
-                        rank_cores = [node_cores[my_pos % len(node_cores)]]
+                    rank_cores = equal_share(node_cores, n_on_node, my_pos)
             else:
                 rank_cores = node_cores
         else:

@@ -151,7 +151,7 @@ def test_plan_cpu_core_layout_divides_the_host_unless_bound_to_the_gpu_node(monk
             monkeypatch.setenv("LOCAL_RANK", str(rank))
             monkeypatch.setattr(reflow_utils,
                                 "resolve_gpu_numa_assignment",
-                                lambda *_, rank=rank: (1, 2, rank, 2, rank))
+                                lambda *_, rank=rank: reflow_utils.GpuNumaAssignment(1, 2, rank, 2, rank))
             _, rank_cores, groups, _, _ = reflow_utils.plan_cpu_core_layout(1, bind_to_gpu_numa_node=bind)
             plans.append((set(rank_cores), groups))
         return plans
@@ -311,6 +311,17 @@ def test_accepts_partial_optimizer_offload(ratio):
     # The sub-groups kept on the device step with torch Adam inside step(), as they do without Reflow.
     config = minimal_reflow_config(offload_optimizer={"device": "cpu", "ratio": ratio})
     assert DeepSpeedConfig(config).zero_config.offload_optimizer.ratio == ratio
+
+
+@pytest.mark.parametrize("nvme_target", ["offload_optimizer", "offload_param"])
+def test_rejects_partial_optimizer_offload_with_nvme(nvme_target):
+    # A sub-group kept on the device needs its master and parameters on it; NVMe swaps either away.
+    config = minimal_reflow_config(offload_optimizer={"device": "cpu", "ratio": 0.5})
+    config["zero_optimization"][nvme_target] = {"device": "nvme", "nvme_path": "/tmp"}
+    if nvme_target == "offload_optimizer":
+        config["zero_optimization"][nvme_target]["ratio"] = 0.5
+    with pytest.raises(ValueError, match="CPU offload only"):
+        DeepSpeedConfig(config)
 
 
 def test_rejects_deepcompile():
@@ -992,16 +1003,16 @@ class TestReflowPartialOffloadMatchesZeroOffload(DistributedTest):
         assert 0 < len(on_device) <= num_sub_groups
         assert set(optimizer._reflow_device_sub_groups) == on_device
         assert {i for i, device in optimizer.subgroup_to_device.items() if device != "cpu"} == on_device
-        assert list(optimizer._reflow_cpu_sub_groups) == sorted(set(range(num_sub_groups)) - on_device)
+        assert list(optimizer._reflow_ready_sub_groups) == sorted(set(range(num_sub_groups)) - on_device)
         assert all(optimizer.fp32_partitioned_groups_flat[i].device.type != "cpu" for i in on_device)
         # The Persist shares count the CPU elements only, and the CPU optimizer holds no state of a device sub-group.
         counts = optimizer._reflow_fusable_counts
         assert all(counts[i] == 0 for i in on_device)
         assert all(counts[i] == optimizer.fp32_partitioned_groups_flat[i].numel()
-                   for i in optimizer._reflow_cpu_sub_groups)
+                   for i in optimizer._reflow_ready_sub_groups)
         assert all(optimizer._reflow_fused_from[i] is None for i in on_device)
         if case == "fused":
-            assert any(optimizer._reflow_fused_from[i] is not None for i in optimizer._reflow_cpu_sub_groups)
+            assert any(optimizer._reflow_fused_from[i] is not None for i in optimizer._reflow_ready_sub_groups)
         device_masters = {id(optimizer.fp32_partitioned_groups_flat[i]) for i in on_device}
         assert not device_masters & set(map(id, optimizer.optimizer.state))
         assert set(map(id, optimizer.backup_optimizer.state)) == device_masters
@@ -1155,6 +1166,12 @@ class TestReflowHyperparametersChangedBetweenBackwardAndStep(DistributedTest):
             if reflow:
                 config["zero_optimization"]["reflow"]["persist_ratio"] = persist_ratio
             engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+            discards = []
+            if reflow:
+                # Count the steps whose previews step() discarded for changed hyperparameters.
+                discard = engine.optimizer._reflow_discard_hyperparams_previews
+                engine.optimizer._reflow_discard_hyperparams_previews = lambda changed: (discards.append(changed),
+                                                                                         discard(changed))[1]
             try:
                 losses = []
                 for step, (inputs, labels) in enumerate(batches):
@@ -1177,7 +1194,7 @@ class TestReflowHyperparametersChangedBetweenBackwardAndStep(DistributedTest):
                     "exp_avg_sq": [safe_get_full_optimizer_state(p, "exp_avg_sq").clone() for p in params],
                     "skipped_steps": engine.skipped_steps,
                     "fused": reflow and any(start is not None for start in engine.optimizer._reflow_fused_from),
-                    "changed_steps": getattr(engine.optimizer, "_reflow_hyperparams_changed_steps", 0),
+                    "changed_steps": len(discards),
                 }
             finally:
                 engine.destroy()
@@ -4064,7 +4081,7 @@ class TestReflowFusedCommitGapBudget(DistributedTest):
             # A commit that covers a third of the elements in the measured gap leaves the rest to backward.
             optimizer = engine.optimizer
             optimizer._reflow_persist_gap = 1.0
-            optimizer._reflow_persist_rate = sum(optimizer._reflow_fusable_elements()) / 3
+            optimizer._reflow_persist_rate = sum(optimizer._reflow_fusable_counts) / 3
             optimizer._reflow_plan_fused_window()
             captured["plan"] = list(optimizer._reflow_fused_from)
 

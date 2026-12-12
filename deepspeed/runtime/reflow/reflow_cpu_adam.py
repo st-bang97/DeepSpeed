@@ -36,6 +36,9 @@ _CPU_DEVICE = torch.device('cpu')
 
 class ReflowCPUAdam(DeepSpeedCPUAdam):
     optimizer_id = 0
+    # A fused Ready commits the master and the moments in the pass that generates the low-precision weights, and a
+    # rollback undoes it; Lion has no such kernels.
+    fused_commit_supported = True
 
     def __init__(self,
                  model_params,
@@ -59,9 +62,6 @@ class ReflowCPUAdam(DeepSpeedCPUAdam):
             num_threads (int): number of CPU threads for the Adam update. ``None`` uses
                 all available cores.
         """
-        if amsgrad:
-            # The kernels take Adam's step; a client Adam(amsgrad=True) must not train silently without it.
-            raise ValueError("ReflowCPUAdam does not support AMSGrad.")
         # Initialize torch.optim.Optimizer directly (rather than via DeepSpeedCPUAdam.__init__)
         # and register a Reflow C++ optimizer in its own registry. This avoids registering a
         # standard cpu_adam optimizer instance and keeps the native state isolated.
