@@ -17,6 +17,7 @@ import psutil
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
+from deepspeed.runtime.utils import partition_uniform
 from deepspeed.utils import logger
 
 
@@ -203,12 +204,11 @@ def resolve_gpu_numa_assignment(local_rank, local_world_size):
 
 
 def equal_share(items, count, position):
-    """The ``position``-th of ``count`` equal shares of ``items``, the first ``len(items) % count`` shares one item
-    longer. With more shares than items a share would be empty; it gets the item at its position instead, so every
-    position gets one."""
-    base, remainder = divmod(len(items), count)
-    start = position * base + min(position, remainder)
-    share = items[start:start + base + (position < remainder)]
+    """The ``position``-th of ``count`` equal shares of ``items`` (DeepSpeed's uniform partition: the first
+    ``len(items) % count`` shares one item longer). With more shares than items a share would be empty; it gets the
+    item at its position instead, so every position gets one."""
+    bounds = partition_uniform(len(items), count)
+    share = items[bounds[position]:bounds[position + 1]]
     return share if share else [items[position % len(items)]]
 
 
