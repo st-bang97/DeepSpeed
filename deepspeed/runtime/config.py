@@ -725,10 +725,6 @@ class DeepSpeedConfig(object):
             if self.grad_accum_dtype is not None and DtypeEnum(self.grad_accum_dtype).value != model_dtype:
                 raise ValueError("Reflow requires data_types.grad_accum_dtype to match the model dtype "
                                  f"({model_dtype}).")
-            if (self.float16_config.fp16_master_weights_and_grads or self.bfloat16_config.bf16_master_weights_and_grads
-                    or self.bfloat16_config.bf16_optimizer_states):
-                raise ValueError("Reflow requires FP32 master weights and optimizer states; "
-                                 "low-precision master weights and optimizer states are not supported.")
 
         if self.float16_config.fp16_master_weights_and_grads:
             assert self.zero_enabled and self.zero_optimization_stage in (

@@ -17,9 +17,15 @@ config `torch_adam: true` or a client PyTorch `Adam`/`AdamW` is remapped to `Ref
 with DeepSpeed's CPU Adam arithmetic rather than PyTorch's.
 
 **Precision support:** FP16, BF16 or FP32 model parameters and gradients (one dtype for the whole model;
-`torch_autocast` runs on FP32 parameters) with FP32 master weights and optimizer states. The kernels read
-the gradients in the model dtype and write the new weights in it. Low-precision master weights/states,
-`fp32_optimizer_states=False` and AMSGrad are rejected at initialization. Use `engine.step()` after
+`torch_autocast` runs on FP32 parameters) with FP32 master weights and optimizer states, or with the weights
+as their own low-precision master (`bf16_master_weights_and_grads`, `fp16_master_weights_and_grads`) and
+moments in FP32 or, with `bf16_optimizer_states` / `fp32_optimizer_states=False`, in the master dtype. The
+kernels read the gradients, the master and the moments in their own dtypes, compute in FP32 and round on
+the store, as ZeRO-Offload's CPU optimizer does. A low-precision master keeps every element on Persist (no
+fused commit, since rolling one back would carry the master's rounding), and a clipped step of such a run
+agrees with ZeRO-Offload within that rounding rather than bit for bit: ZeRO-Offload clips the gradient in
+place in the master dtype, Reflow applies the clip factor in FP32 inside the kernel. AMSGrad is rejected at
+initialization. Use `engine.step()` after
 `deepspeed.initialize()`; direct `ReflowCPUAdam.step()` and `ReflowCPULion.step()` calls are rejected.
 
 This directory is the implementation. A fine-tuning example is planned for

@@ -49,15 +49,13 @@ class ReflowCPULion(DeepSpeedCPULion):
                  num_threads=None):
         """Reflow CPU Lion.
 
-        Same arguments as :class:`DeepSpeedCPULion`, requiring ``fp32_optimizer_states=True``, plus:
+        Same arguments as :class:`DeepSpeedCPULion` (``fp32_optimizer_states=False`` keeps the momentum in the
+        master dtype, which the kernel reads as it reads the master), plus:
 
         Arguments:
             num_threads (int): number of CPU threads for the Lion update. ``None`` uses
                 all available cores.
         """
-        if not fp32_optimizer_states:
-            raise ValueError("ReflowCPULion requires FP32 optimizer states; fp32_optimizer_states=False "
-                             "is not supported.")
         # Initialize torch.optim.Optimizer directly (rather than via DeepSpeedCPULion.__init__)
         # and register a Reflow C++ optimizer in its own registry. This avoids registering a
         # standard cpu_lion optimizer instance and keeps the native state isolated.

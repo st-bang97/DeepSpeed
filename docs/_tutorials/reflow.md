@@ -78,7 +78,7 @@ With `gradient_clipping: 1.0` in the same setup, Reflow's optimizer step average
 
 ## Limitations
 
-- Reflow uses FP16, BF16 or FP32 model parameters and gradients, one dtype for the whole model (`torch_autocast` runs on FP32 parameters), with FP32 master weights and optimizer states. Low-precision master weights/states, `fp32_optimizer_states: false` and AMSGrad are rejected.
+- Reflow uses FP16, BF16 or FP32 model parameters and gradients, one dtype for the whole model (`torch_autocast` runs on FP32 parameters), with FP32 master weights and optimizer states, or with the weights as their own master (`bf16_master_weights_and_grads`, `fp16_master_weights_and_grads`) and moments in FP32 or in the master dtype (`bf16_optimizer_states`). A low-precision master keeps every element on Persist; `persist_ratio` does not apply to it. AMSGrad is rejected.
 - Use `engine.step()` after `deepspeed.initialize()`. Direct `ReflowCPUAdam.step()` and `ReflowCPULion.step()` calls are rejected.
 - Reflow requires ZeRO stage 3 with optimizer offload; unsupported stages and offload devices are rejected when the configuration is parsed.
 - The CPU Adam/Lion extension must be built with AVX2 or AVX-512; Reflow raises an error when it creates the optimizer on other builds.

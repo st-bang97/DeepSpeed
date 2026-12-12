@@ -331,31 +331,36 @@ def test_rejects_muon_config():
         DeepSpeedConfig(config)
 
 
-@pytest.mark.parametrize("precision_config, error", [
-    ({
+@pytest.mark.parametrize("precision_config", [
+    {
         "bf16": {
             "enabled": True,
             "bf16_master_weights_and_grads": True
         }
-    }, "requires FP32 master weights"),
-    ({
+    },
+    {
         "bf16": {
             "enabled": True,
+            "bf16_master_weights_and_grads": True,
             "bf16_optimizer_states": True
         }
-    }, "requires FP32 master weights"),
-    ({
+    },
+    {
+        "bf16": {
+            "enabled": False
+        },
         "fp16": {
+            "enabled": True,
             "fp16_master_weights_and_grads": True
         }
-    }, "requires FP32 master weights"),
+    },
 ])
-def test_rejects_unsupported_precision(precision_config, error):
-    # These combinations must fail before any worker or native optimizer is created.
+def test_accepts_low_precision_master_weights_and_states(precision_config):
+    # The weights are their own master; the kernels read a master of the gradient dtype.
     config = minimal_reflow_config()
     config.update(precision_config)
-    with pytest.raises(ValueError, match=error):
-        DeepSpeedConfig(config)
+    parsed = DeepSpeedConfig(config)
+    assert parsed.bfloat16_config.bf16_master_weights_and_grads or parsed.float16_config.fp16_master_weights_and_grads
 
 
 @pytest.mark.parametrize("model_dtype, grad_dtype", [("bf16", "fp32"), ("bf16", "fp16"), ("fp16", "fp32"),
@@ -853,6 +858,61 @@ class TestReflowFP32ModelMatchesZeroOffload(DistributedTest):
             assert any(start is not None for start in actual["optimizer"]._reflow_fused_from)
         keys = ("losses", "fp32_params", "exp_avg") if case == "lion" else None
         assert_collected_equal(expected, actual, keys=keys)
+
+
+@pytest.mark.parametrize("case", ["bf16_master", "bf16_master_clipping", "bf16_states", "fp16_master"])
+@needs_gpu_accelerator
+class TestReflowLowPrecisionMasterMatchesZeroOffload(DistributedTest):
+    world_size = [1, 2]
+
+    def test_matches_zero_offload(self, case):
+        """The weights are their own low-precision master, with FP32 or BF16 moments: the kernels read the master
+        of the gradient dtype and round it on the store as ZeRO-Offload's CPU optimizer does. Such a run keeps
+        every element on Persist, so a clipped step stays a rerun inside step() and nothing is rolled back.
+        ZeRO-Offload takes a low-precision master with CPU Adam only, so Lion is not among the cases."""
+        skip_if_reflow_training_unsupported("adam")
+        if case == "fp16_master" and not get_accelerator().is_fp16_supported():
+            pytest.skip("the accelerator does not support FP16")
+        hidden_dim = 64
+        torch.manual_seed(1234)
+        initial_model = SimpleModel(hidden_dim=hidden_dim, nlayers=2)
+        dtype = torch.float16 if case == "fp16_master" else torch.bfloat16
+        batches = make_batches(hidden_dim, count=4, dtype=dtype)
+
+        def run(reflow):
+            model = copy.deepcopy(initial_model)
+            config = get_variant_config(reflow, "adam")
+            if case == "fp16_master":
+                config["bf16"] = {"enabled": False}
+                config["fp16"] = {"enabled": True, "loss_scale": 128, "fp16_master_weights_and_grads": True}
+            else:
+                config["bf16"] = {
+                    "enabled": True,
+                    "bf16_master_weights_and_grads": True,
+                    "bf16_optimizer_states": case == "bf16_states"
+                }
+            if case == "bf16_master_clipping":
+                config["gradient_clipping"] = 0.05
+            return train_and_collect(model, config, batches, state_keys=FUSED_STATE_KEYS)
+
+        expected = run(reflow=False)
+        actual = run(reflow=True)
+        assert issubclass(actual["cpu_optimizer"], ReflowCPUAdam)
+        assert all(param.dtype == dtype for param in actual["fp32_params"])
+        # The hp-param API gathers the moments in the master dtype; the CPU optimizer keeps them as configured.
+        state_dtype = torch.bfloat16 if case == "bf16_states" else torch.float32
+        moments = actual["optimizer"].optimizer.state.values()
+        assert {state["exp_avg"].dtype for state in moments if "exp_avg" in state} == {state_dtype}
+        assert not actual["optimizer"]._reflow_fused_enabled
+        if case == "bf16_master_clipping":
+            # ZeRO-Offload clips the BF16 gradient in place, rounding the scaled gradient to BF16; Reflow applies the
+            # clip factor in FP32 inside the kernel, so the two agree within the master's rounding.
+            tolerance = (2e-2, 2e-3)
+            assert_collected_close(expected, actual,
+                                   {key: tolerance
+                                    for key in ("losses", "fp32_params", *FUSED_STATE_KEYS)})
+        else:
+            assert_collected_equal(expected, actual)
 
 
 @pytest.mark.parametrize("gradient_clipping, persist_ratio", [(0.0, 1.0), (0.0, 0.5), (1.0, 1.0)])
@@ -1604,15 +1664,19 @@ class TestReflowPrecisionValidation(DistributedTest):
     non_daemonic_procs = True
 
     @pytest.mark.parametrize("optimizer_type", [DeepSpeedCPUAdam, DeepSpeedCPULion])
-    def test_rejects_low_precision_client_states(self, optimizer_type):
+    def test_remap_keeps_the_client_state_dtype_choice(self, optimizer_type):
         builder = CPULionBuilder if optimizer_type is DeepSpeedCPULion else CPUAdamBuilder
         if not deepspeed.ops.__compatible_ops__.get(builder.NAME, False):
             pytest.skip("the CPU optimizer builder is not supported on this accelerator")
+        skip_if_reflow_training_unsupported("lion" if optimizer_type is DeepSpeedCPULion else "adam")
         model = SimpleModel(hidden_dim=16, nlayers=2)
         optimizer = optimizer_type(model.parameters(), fp32_optimizer_states=False)
         config = get_variant_config(reflow=True, variant="client_optimizer")
-        with pytest.raises(ZeRORuntimeException, match="requires FP32 optimizer states"):
-            deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+        engine, zero_optimizer, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+        try:
+            assert zero_optimizer.optimizer.fp32_optimizer_states is False
+        finally:
+            engine.destroy()
 
     @pytest.mark.parametrize("precision", ["bf16", "fp16"])
     def test_initializes_half_precision_zero_init_model(self, precision):

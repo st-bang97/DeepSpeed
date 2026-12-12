@@ -507,6 +507,20 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
     # ------------------------------------------------------------------ #
     # offload / partition setup
     # ------------------------------------------------------------------ #
+    def _configure_master_weights(self, *args, fp16_offload_validator=None, bf16_offload_validator=None, **kwargs):
+        # The base validators accept DeepSpeedCPUAdam by exact type. Its Reflow subclass takes the same
+        # low-precision master through its own kernels, so it stands in for it here; Lion stays excluded, as in
+        # ZeRO-Offload.
+        def validator():
+            assert self.offload_optimizer and isinstance(self.optimizer, ReflowCPUAdam), (
+                "Master weights feature requires ZeRO-3 Offload with ReflowCPUAdam. "
+                f"Current ZeRO-3 Offload:{self.offload_optimizer} optimizer type {type(self.optimizer)}.")
+
+        return super()._configure_master_weights(*args,
+                                                 fp16_offload_validator=validator if fp16_offload_validator else None,
+                                                 bf16_offload_validator=validator if bf16_offload_validator else None,
+                                                 **kwargs)
+
     def _configure_offloading(self, offload_optimizer_config, offload_param_config):
         super()._configure_offloading(offload_optimizer_config, offload_param_config)
         assert self.offload_optimizer, "Reflow requires optimizer offload (offload_optimizer device='cpu' or 'nvme')"
@@ -1233,12 +1247,16 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         return any(ratio != 1.0 for ratio in self._reflow_persist_ratios)
 
     def _reflow_setup_persist_budget(self):
+        # A fused commit is undone by a rollback when the step is clipped or its hyperparameters change, and a
+        # rollback of a low-precision master would carry its rounding; such a run keeps every element on Persist.
+        low_precision_master = self.master_weights_and_grads_dtype != torch.float32
         ratios, overrode = self._reflow_config.persist_ratios(
             scale_may_change=self.clip_grad > 0. or self.dynamic_loss_scale,
-            fused_commit_supported=not hasattr(self.optimizer, "ds_opt_lion"))
+            fused_commit_supported=not hasattr(self.optimizer, "ds_opt_lion") and not low_precision_master)
         if overrode:
-            logger.warning("zero_optimization.reflow.persist_ratio applies to Adam; ReflowCPULion has no fused "
-                           "commit, so Persist keeps every element.")
+            logger.warning("zero_optimization.reflow.persist_ratio applies to Adam with an FP32 master; ReflowCPULion "
+                           "has no fused commit and a low-precision master cannot be rolled back exactly, so Persist "
+                           "keeps every element.")
         self._reflow_persist_ratios = ratios
         # "search": measure the iteration time of a few shares and keep the fastest (see _reflow_search_observe).
         # The clipped share is searched on its own, on clipped steps only, while the backward share is kept.

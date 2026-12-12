@@ -68,9 +68,6 @@ def maybe_remap_client_optimizer(engine: "DeepSpeedEngine", optimizer):
     from deepspeed.ops.adam import DeepSpeedCPUAdam
     from deepspeed.ops.lion import DeepSpeedCPULion
     from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
-    if not getattr(optimizer, "fp32_optimizer_states", True):
-        raise ZeRORuntimeException("Reflow requires FP32 optimizer states; fp32_optimizer_states=False "
-                                   "is not supported.")
     if isinstance(optimizer, (ReflowCPUAdam, ReflowCPULion)):
         return optimizer
     if isinstance(optimizer, MuonWithAuxAdam):
@@ -96,12 +93,15 @@ def maybe_remap_client_optimizer(engine: "DeepSpeedEngine", optimizer):
     else:
         keep = ("lr", "betas", "eps", "weight_decay", "bias_correction", "amsgrad", "maximize")
     param_groups = [{"params": g["params"], **{k: g[k] for k in keep if k in g}} for g in optimizer.param_groups]
+    # A DeepSpeed CPU optimizer may keep its moments in the master dtype; a torch optimizer keeps them in FP32.
+    fp32_optimizer_states = getattr(optimizer, "fp32_optimizer_states", True)
     if is_lion:
         log_dist(f"Reflow enabled: remapping client optimizer {name} to ReflowCPULion", ranks=[0])
         return ReflowCPULion(param_groups,
                              lr=defaults.get("lr", 1e-3),
                              betas=defaults.get("betas", (0.9, 0.999)),
                              weight_decay=defaults.get("weight_decay", 0.0),
+                             fp32_optimizer_states=fp32_optimizer_states,
                              num_threads=reflow_num_threads(engine))
     adamw_mode = getattr(optimizer, "adam_w_mode", None)
     if adamw_mode is None:
@@ -116,4 +116,5 @@ def maybe_remap_client_optimizer(engine: "DeepSpeedEngine", optimizer):
                          amsgrad=defaults.get("amsgrad", False),
                          maximize=defaults.get("maximize", False),
                          adamw_mode=bool(adamw_mode),
+                         fp32_optimizer_states=fp32_optimizer_states,
                          num_threads=reflow_num_threads(engine))

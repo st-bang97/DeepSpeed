@@ -51,16 +51,14 @@ class ReflowCPUAdam(DeepSpeedCPUAdam):
                  maximize=False):
         """Reflow CPU Adam(W).
 
-        Same arguments as :class:`DeepSpeedCPUAdam`, requiring ``fp32_optimizer_states=True``, plus:
+        Same arguments as :class:`DeepSpeedCPUAdam` (``fp32_optimizer_states=False`` keeps the moments in the
+        master dtype, which the kernels read as they read the master), plus:
 
         Arguments:
             maximize (bool): maximize the objective instead of minimizing it; may be overridden per group.
             num_threads (int): number of CPU threads for the Adam update. ``None`` uses
                 all available cores.
         """
-        if not fp32_optimizer_states:
-            raise ValueError("ReflowCPUAdam requires FP32 optimizer states; fp32_optimizer_states=False "
-                             "is not supported.")
         if amsgrad:
             # The kernels take Adam's step; a client Adam(amsgrad=True) must not train silently without it.
             raise ValueError("ReflowCPUAdam does not support AMSGrad.")
