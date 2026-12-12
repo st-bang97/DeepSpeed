@@ -186,11 +186,21 @@ this combination is not validated and may produce wrong results; Reflow logs a w
 such parameters.
 
 Pick the core split for your CPU: with `C` cores visible per rank, reserve a few for the main thread
-and give the rest to the workers (e.g. on a 9-core-per-rank box, `main_thread_cores: 2` +
-`bucketwise_cores_per_worker: 7`). Launch with `deepspeed --bind_cores_to_rank` to pin each rank to
+and leave the rest to the one worker team (e.g. on a 9-core-per-rank box, `main_thread_cores: 2`;
+`bucketwise_cores_per_worker` stays `null`). Launch with `deepspeed --bind_cores_to_rank` to pin each rank to
 the cores physically attached to its GPU; Reflow keeps a launcher's affinity. Ranks left unpinned
 divide the whole host among themselves, node by node and in the order of their GPUs' NUMA nodes; set
 `bind_to_gpu_numa_node: true` to keep an unpinned rank on its GPU's node instead.
+
+One worker team is the default and the fastest configuration measured. The team is one optimizer pool
+thread over all the worker CPUs: it queues the flushes in submission order, and a persistent native
+writer team pinned to the same CPUs runs them, splitting every DMA chunk across all its writers
+without a barrier, so no core waits for a task and no Python runs per core. Splitting the CPUs into
+several teams (`bucketwise_cores_per_worker`) puts a Python task per team on the pool threads, and each
+task contends for the GIL with the launch-bound autograd thread: on a 2-GPU host with 20 cores,
+three or six teams were 10-12% slower than one team on OPT-350m, and cutting each flush into one task
+per team made them slower still (5-18%). Keep the default unless a measurement on your hardware says
+otherwise; `state_update_cores: "adaptive"` also needs the single team.
 
 By default, counts refer to logical CPUs in the rank's affinity mask. The initializing thread is pinned
 to `main_thread_cores` CPU IDs and workers use the remaining IDs; SMT siblings may still be shared.
@@ -203,7 +213,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `pin_main_thread` | `true` | Pins the initializing thread to the reserved main CPUs; `engine.destroy()` restores its original affinity. |
 | `bind_to_gpu_numa_node` | `false` | The CPUs of a rank the launcher left unpinned. `false` takes an equal share of the whole host, node by node, in the order of the ranks' GPU nodes; `true` takes the NUMA node of its own GPU (from the PCIe topology), shared with the other GPUs on it. A launcher affinity (`--bind_cores_to_rank`, numactl, taskset) is kept either way. |
 | `worker_core_type` | `"logical"` | `"physical"` uses one logical CPU per remaining physical core. |
-| `bucketwise_cores_per_worker` | `null` | One optimizer worker uses the rank's worker CPUs by default. A positive limit splits each NUMA-local CPU set into groups of at most that size. |
+| `bucketwise_cores_per_worker` | `null` | One optimizer worker team over all of the rank's worker CPUs: one pool thread queues the flushes in order and a persistent native writer team runs them, so no Python runs per core. This default was the fastest in every measurement (see below). A positive limit splits each NUMA-local CPU set into teams of at most that size, which `state_update_cores: "adaptive"` cannot pace. |
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |
 | `state_update_cores` | `"adaptive"` | Worker CPU IDs used by the state commit during forward. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left; with several optimizer workers the commit uses every worker CPU. An integer caps the commit to that many CPUs; `null` uses all worker CPUs. A commit on every core saturates the memory channels and slows the main thread's forward by up to 14%; on fewer cores it takes that bandwidth only as fast as it must. |
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |
@@ -212,7 +222,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `ready_preview` | `"always"` | When Ready runs for a step whose final gradient scale can differ from the preview scale (gradient clipping or a loss-scale change). `"always"` runs it during backward at the preview scale and recomputes every range inside `step()` when the scale changes. `"adaptive"` stops the backward Ready once four consecutive steps ended that way and computes each range once inside `step()` at the final scale; the first step that keeps the preview scale brings it back. |
 
 For example, this reserves one physical main core, uses its SMT siblings for the main thread,
-and keeps optimizer pool threads on fixed CPU masks:
+keeps the single worker team on a fixed CPU mask and caps the forward state commit at four CPUs:
 
 ```json
 "reflow": {
@@ -220,7 +230,6 @@ and keeps optimizer pool threads on fixed CPU masks:
     "main_thread_core_type": "physical",
     "pin_main_thread": true,
     "worker_core_type": "logical",
-    "bucketwise_cores_per_worker": 4,
     "bucketwise_worker_affinity": "thread",
     "state_update_cores": 4
 }
