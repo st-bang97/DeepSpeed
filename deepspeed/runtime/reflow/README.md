@@ -94,7 +94,9 @@ NUMA-local CPU mask, and a worker restores that mask after running Persist.
 
 With `persist_ratio` below `1.0`, the Ready pass of the highest subgroups also stores the FP32 master
 and the moments (a fused commit: 28 bytes per element in one pass instead of 16 for Ready plus 26 for
-Persist), and Persist covers only the remaining elements. Persist keeps the lowest offsets of the
+Persist), and Persist covers only the remaining elements; sub-groups kept on the device
+(`offload_optimizer.ratio` below `1.0`) have no CPU state and count for neither pass, so the shares and
+the `"gap"` budget divide the CPU elements. Persist keeps the lowest offsets of the
 lowest subgroups, whose gradients arrive last and whose Ready therefore has the least backward left
 to hide behind; the boundary sits on a multiple of 128 elements so that neither side ends in a
 scalar SIMD tail inside the partition and the split rounds exactly like one pass. A fused Ready logs the element spans it committed, in blocks of 65536 elements whose
@@ -178,9 +180,12 @@ to the original optimizer cannot follow the remapping and is rejected.
 }
 ```
 
-Reflow keeps the optimizer state in CPU RAM (`offload_optimizer.device: "cpu"`). Partial optimizer
-offload (`offload_optimizer.ratio < 1.0`) is not supported. If `data_types.grad_accum_dtype` is set,
-it must match the FP16 or BF16 model dtype. It is mutually
+Reflow keeps the optimizer state in CPU RAM (`offload_optimizer.device: "cpu"`). With partial optimizer
+offload (`offload_optimizer.ratio < 1.0`) the lowest sub-groups stay on the device as in ZeRO-Offload:
+their gradients accumulate in a slot on the device and torch Adam steps them inside `step()` (Adam/AdamW
+with bias correction and `cpu` offload only, as there), while Ready and Persist cover the CPU sub-groups
+and `persist_ratio` counts their elements only. If `data_types.grad_accum_dtype` is set,
+it must match the model dtype. It is mutually
 exclusive with `super_offload` and `zenflow` (the config validator raises a clear error otherwise;
 see `config.reflow_compat_check`), and with DeepCompile, whose ZeRO-3 backward reduces gradients
 without `partition_grads`, where Reflow launches its workers (rejected in `DeepSpeedConfig`). The
@@ -203,9 +208,11 @@ applied before backward keeps the overlap. `offload_states()` and the full-gradi
 APIs and `safe_update_full_grad_vectorized` work. Checked against ZeRO-Offload with the same seeds on two
 GPUs (six steps; bit-identical losses, parameters and optimizer state): the default configuration,
 `zero_hpz_partition_size: 2`, `gradient_accumulation_steps: 2`, `engine.compile()`, `torch_adam: true`
-(identical to DeepSpeed CPU Adam, not to PyTorch Adam), and `zero_quantized_weights`. Not verified: NVMe
-offload (the test host lost its NVMe), non-CUDA accelerators (always on the OpenMP path), the hybrid
-engine, and per-parameter partition groups.
+(identical to DeepSpeed CPU Adam, not to PyTorch Adam), and `zero_quantized_weights`; partial optimizer
+offload at the ratios 0.5, 0.25 and 0.0 (with clipping, gradient accumulation, fused commits, FP16, FP32,
+a BF16 master, two parameter groups and a checkpoint resume) by the unit tests on one and two GPUs. Not
+verified: NVMe offload (the test host lost its NVMe), non-CUDA accelerators (always on the OpenMP path),
+the hybrid engine, and per-parameter partition groups.
 
 Per-parameter ZeRO-3 partition groups (e.g. AutoEP expert parallelism) run, and the grad-norm
 reduction follows each subgroup's partition and expert-parallel groups like the base optimizer, but
@@ -244,7 +251,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |
 | `state_update_cores` | `"adaptive"` | Worker CPU IDs used by the state commit during forward. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left; with several optimizer workers the commit uses every worker CPU. An integer caps the commit to that many CPUs; `null` uses all worker CPUs. A commit on every core saturates the memory channels and slows the main thread's forward by up to 14%; on fewer cores it takes that bandwidth only as fast as it must. |
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |
-| `persist_ratio` | `"gap"` | Share of the resident optimizer elements Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (DeepSpeed's default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Adam only; Lion keeps every element on Persist, with a warning when a share was set. |
+| `persist_ratio` | `"gap"` | Share of the resident optimizer elements (the CPU sub-groups'; with `offload_optimizer.ratio < 1` the sub-groups on the device are not counted) Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (DeepSpeed's default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Adam only; Lion keeps every element on Persist, with a warning when a share was set. |
 | `persist_ratio_clipped` | `null` | The share Persist keeps on a step whose final gradient scale differs from the preview (clipping or a loss-scale change). That step reruns every range inside `step()`, so a smaller share commits more state in that pass. `null` uses `persist_ratio`. |
 | `ready_preview` | `"always"` | When Ready runs for a step whose final gradient scale can differ from the preview scale (gradient clipping or a loss-scale change). `"always"` runs it during backward at the preview scale and recomputes every range inside `step()` when the scale changes. `"adaptive"` stops the backward Ready once four consecutive steps ended that way and computes each range once inside `step()` at the final scale; the first step that keeps the preview scale brings it back. |
 

@@ -63,7 +63,8 @@ class ReflowConfig(DeepSpeedConfigModel):
     persist_ratio: Union[Annotated[float, Field(ge=0.0, le=1.0)], Literal["gap", "search"]] = "gap"
     """Share of the resident optimizer elements whose FP32 master and moments Persist commits after
     ``step()``. The rest commit during backward in the pass that generates their low-precision weights,
-    which moves 28 instead of 16 + 26 bytes per element (Adam only). ``"gap"``, the default, persists only
+    which moves 28 instead of 16 + 26 bytes per element (Adam only). With ``offload_optimizer.ratio`` below
+    1 the sub-groups kept on the device are stepped by torch Adam inside ``step()`` and are not counted. ``"gap"``, the default, persists only
     what the commit can finish between ``step()`` and the first optimizer work of the next step.
     ``"search"`` measures the iteration time of the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
     keeps the fastest for 100 steps, then re-measures its neighbours. When gradient clipping is on or the

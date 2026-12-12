@@ -23,7 +23,8 @@ from deepspeed.runtime.reflow import reflow_utils
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
 from deepspeed.runtime.zero.partition_parameters import Parameter, Tensor
 from deepspeed.runtime.zero.partitioned_param_coordinator import iter_params
-from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3, INIT_OPTIMIZER_TIMER
+from deepspeed.runtime.zero.stage3 import (DeepSpeedZeroOptimizer_Stage3, INIT_OPTIMIZER_TIMER,
+                                           PARTIAL_OFFLOAD_NO_BIAS_CORRECTION)
 from deepspeed.runtime.zero.utils import get_norm_dtype
 from deepspeed.runtime.utils import (combine_grad_norm_groups, has_inf_or_nan, is_invalid_grad_norm,
                                      is_model_parallel_parameter, mask_nan_or_inf_with_val_inplace)
@@ -131,8 +132,15 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # ~2 bytes/param. Read before super().__init__, whose initialize_optimizer_states sizes the buffers.
         # Unsupported runs fall back with a warning (see _resolve_single_grad_buffer_eligibility).
         self._single_grad_buffer = os.getenv("REFLOW_SINGLE_GRAD_BUFFER", "0") == "1"
+        # The sub-groups kept on the device (offload_optimizer.ratio < 1) and the ones Reflow steps on the CPU; set
+        # by _create_fp32_partitions, which assigns the devices. The parent constructor builds the torch Adam of the
+        # device sub-groups for a DeepSpeedCPUAdam by exact type only, so it sees a full offload and
+        # _create_fp32_partitions restores the ratio and builds that optimizer for the Reflow subclass.
+        self._reflow_device_sub_groups = frozenset()
+        self._reflow_cpu_sub_groups = ()
+        self._reflow_offload_ratio = kwargs.pop("offload_ratio", 1.0)
 
-        super().__init__(module, init_optimizer, param_names, timers, ds_config, **kwargs)
+        super().__init__(module, init_optimizer, param_names, timers, ds_config, offload_ratio=1.0, **kwargs)
         if self.dtype == torch.float16:
             # Accumulate overflow before D2H. ZeRO-3 reduces and clears this flag in has_overflow().
             with get_accelerator().stream(self.reduce_and_partition_stream):
@@ -532,7 +540,57 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self.state_update_cores = self._reflow_config.state_update_cores
 
     def _create_fp32_partitions(self):
+        # The parent constructor saw offload_ratio=1.0 (see __init__); the partitions take the configured ratio.
+        self.partial_offload = self._reflow_offload_ratio
         super()._create_fp32_partitions(create_offloaded_master=self._create_offloaded_master)
+        self._reflow_device_sub_groups = frozenset(sub_group_id
+                                                   for sub_group_id, device in self.subgroup_to_device.items()
+                                                   if device != 'cpu')
+        self._reflow_cpu_sub_groups = tuple(sub_group_id for sub_group_id in range(len(self.fp16_groups))
+                                            if sub_group_id not in self._reflow_device_sub_groups)
+        if self._reflow_device_sub_groups:
+            self._reflow_build_device_optimizer()
+            if dist.get_rank() == 0:
+                numel = self.fp16_partitioned_groups_flat_numel
+                on_device = sum(numel[sub_group_id] for sub_group_id in self._reflow_device_sub_groups)
+                logger.info(f"Reflow: offload_optimizer.ratio={self.partial_offload} keeps "
+                            f"{len(self._reflow_device_sub_groups)} of {len(numel)} sub-groups ({on_device} of "
+                            f"{sum(numel)} elements) on the device, where torch Adam steps them inside step(); "
+                            "Ready and Persist cover the CPU sub-groups.")
+
+    def _reflow_build_device_optimizer(self):
+        """The torch Adam that steps the sub-groups kept on the device (``offload_optimizer.ratio`` below 1), as
+        the parent constructor builds it for a plain DeepSpeedCPUAdam: the same update rule (decoupled weight decay
+        in adam_w_mode, L2 otherwise), one param group per group of the CPU optimizer, and a placeholder parameter
+        because a torch optimizer refuses an empty group. ``_sync_backup_optimizer_group`` copies a group's
+        hyperparameters before each step."""
+        optimizer = self.optimizer
+        if not isinstance(optimizer, ReflowCPUAdam):
+            raise ValueError("offload_optimizer.ratio < 1 steps the sub-groups kept on the device with torch Adam; "
+                             f"Reflow supports it with Adam/AdamW only, not {type(optimizer).__name__}.")
+        if self.swap_optimizer:
+            raise ValueError("Reflow does not combine offload_optimizer.ratio < 1 with NVMe optimizer offload.")
+        if not all(group.get("bias_correction", True) for group in optimizer.param_groups):
+            raise ValueError(PARTIAL_OFFLOAD_NO_BIAS_CORRECTION)
+        placeholder = torch.nn.Parameter(torch.zeros(1, dtype=self.dtype, device=get_accelerator().device_name()))
+        device_optimizer_class = torch.optim.AdamW if optimizer.adam_w_mode else torch.optim.Adam
+        first, *others = optimizer.param_groups
+        self.backup_optimizer = device_optimizer_class([placeholder],
+                                                       lr=first["lr"],
+                                                       betas=first["betas"],
+                                                       eps=first["eps"],
+                                                       weight_decay=first["weight_decay"],
+                                                       amsgrad=first.get("amsgrad", False),
+                                                       maximize=first.get("maximize", False))
+        for group in others:
+            backup_group = {key: value for key, value in group.items() if key != "params"}
+            self.backup_optimizer.add_param_group(dict(backup_group, params=[]))
+
+    def _sync_backup_optimizer_group(self, param_group_id):
+        super()._sync_backup_optimizer_group(param_group_id)
+        # ReflowCPUAdam takes maximize per group, which the base optimizer's sync does not know.
+        self.backup_optimizer.param_groups[param_group_id]["maximize"] = self.optimizer.param_groups[
+            param_group_id].get("maximize", False)
 
     def _create_offloaded_master(self, partition, device):
         dtype = self.master_weights_and_grads_dtype
@@ -759,17 +817,22 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             # NVMe-optimizer subgroups use the same CPU half buffer for the reduced grad -- only the
             # optimizer STATE is swapped to disk, never the gradient, so they need this buffer too.
             grad_dtype = self.dtype
-            grad_buffers = []
             # Single-buffer mode allocates one slot (kept as a length-1 list so [0] indexing works);
             # the param output is written into fp16_flat instead of a second slot.
             num_grad_slots = 1 if self._single_grad_buffer else 2
-            for _ in range(num_grad_slots):
-                device = self.subgroup_to_device[i]
-                if self.offload_optimizer_pin_memory and device == 'cpu':
-                    subgroup_gradient_buffer = get_accelerator().pin_empty(num_elements, dtype=grad_dtype).zero_()
-                else:
-                    subgroup_gradient_buffer = torch.zeros(num_elements, dtype=grad_dtype, device=device)
-                grad_buffers.append(subgroup_gradient_buffer)
+            if i in self._reflow_device_sub_groups:
+                # A sub-group kept on the device accumulates its gradients in one slot there: no Ready writes a
+                # second slot and no Persist reads the previous window, so both slot indices select it.
+                device_slot = torch.zeros(num_elements, dtype=grad_dtype, device=self.subgroup_to_device[i])
+                grad_buffers = [device_slot] * num_grad_slots
+            else:
+                grad_buffers = []
+                for _ in range(num_grad_slots):
+                    if self.offload_optimizer_pin_memory:
+                        subgroup_gradient_buffer = get_accelerator().pin_empty(num_elements, dtype=grad_dtype).zero_()
+                    else:
+                        subgroup_gradient_buffer = torch.zeros(num_elements, dtype=grad_dtype, device='cpu')
+                    grad_buffers.append(subgroup_gradient_buffer)
             self._cpu_grad_double_buffers.append(grad_buffers)
             # The half-precision grad dtype differs from the FP32 param, so leave .grad unset;
             # the kernels read the grad double-buffer directly.
@@ -878,6 +941,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         check_source = stream_needs_sync and (ipg_storage is not None or checkpoint_grads)
         # This output slot is separate from the GPU weights read by checkpoint recomputation.
         stage_checkpoints = self.clip_grad <= 0. and not self.dynamic_loss_scale and not self.offload_param
+        device_sub_groups = self._reflow_device_sub_groups
 
         for param, grad_partition, param_id in zip(params_to_release, grad_partitions, param_ids):
             copy_event = None
@@ -896,17 +960,20 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
             grad_position_entry = self.grad_position[param_id]
             sub_group_id, dest_offset, _ = grad_position_entry
+            # A sub-group kept on the device (offload_optimizer.ratio < 1) gets no Ready: step() runs torch Adam
+            # on it from its slot on the device.
+            on_device = sub_group_id in device_sub_groups
             checkpoint_step, shared = self._reflow_checkpoint_visits.get(param_id, (None, False))
             checkpointed = checkpoint_step is not None
             # A shared checkpoint weight can receive multiple reductions in this micro-step.
             # Leave its Ready until step() so it only runs on the complete gradient.
-            enqueue_ready = (is_boundary and (not checkpointed or (stage_checkpoints and not shared))
+            enqueue_ready = (is_boundary and (not checkpointed or (stage_checkpoints and not shared)) and not on_device
                              and not self._swappable_optimizer_subgroup(sub_group_id))
             stage_checkpoint = enqueue_ready and checkpointed
             boundary_grad = is_boundary and (not checkpointed or stage_checkpoint)
             first_grad = param_id not in self._reflow_window_grad_ids
             self._reflow_window_grad_ids.add(param_id)
-            if is_boundary and param_id in self._reflow_boundary_grad_ids:
+            if is_boundary and param_id in self._reflow_boundary_grad_ids and not on_device:
                 # A reentrant backward can submit a second gradient after Ready has
                 # started reading this range. Finish that use before replacing it.
                 self._bucketwise_schedule_enqueue_ranges(enqueues)
@@ -967,7 +1034,26 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     grad_buffer = converted_grad
                     grad_numel = grad_buffer.numel()
             else:
-                if is_boundary:
+                if on_device:
+                    # The slot is on the device: add the gradient to it on the copy stream, where this window's
+                    # earlier writes of the slot went.
+                    pending_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=True)
+                    dst_slice = pending_buffer.narrow(0, dest_offset, grad_numel)
+                    with copy_scope():
+                        dst_slice.add_(converted_grad.view(dst_slice.shape))
+                        if is_boundary and stream_needs_sync:
+                            accum_event = get_accelerator().Event()
+                            accum_event.record(copy_grad_stream)
+                        if reads_ipg:
+                            copy_event = self._new_copy_event(copy_grad_stream)
+                            self._ipg_read_events[comm_dtype] = copy_event
+                    if is_boundary:
+                        if stream_needs_sync:
+                            # The norm reads the sum on the bucket's producer stream.
+                            current_stream.wait_event(accum_event)
+                        grad_buffer = dst_slice
+                        grad_numel = grad_buffer.numel()
+                elif is_boundary:
                     pending_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=True)
                     dst_slice = pending_buffer.narrow(0, dest_offset, grad_numel)
                     if accum_staging is None and norm_staging is not None:
@@ -1272,11 +1358,14 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             self._reflow_plan_fused_window()
 
     def _reflow_fusable_elements(self):
-        # NVMe parameter partitions and NVMe optimizer state keep the two-pass update.
+        # NVMe parameter partitions and NVMe optimizer state keep the two-pass update. The sub-groups kept on the
+        # device (offload_optimizer.ratio < 1) have no CPU state, so neither pass covers them: persist_ratio and
+        # the "gap" budget divide the CPU elements only.
         counts = []
         for sub_group_id, param in enumerate(self.fp32_partitioned_groups_flat):
             resident = (param is not None and self.fp16_partitioned_groups_flat[sub_group_id] is not None
-                        and not self._swappable_optimizer_subgroup(sub_group_id))
+                        and not self._swappable_optimizer_subgroup(sub_group_id)
+                        and sub_group_id not in self._reflow_device_sub_groups)
             counts.append(param.numel() if resident else 0)
         return counts
 
@@ -1296,9 +1385,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             counts, clipped, self._reflow_search_clipped)
         if (fused or fused_clipped) and not self._reflow_plan_logged and dist.get_rank() == 0:
             self._reflow_plan_logged = True
+            on_device = sum(self.fp16_partitioned_groups_flat_numel[sub_group_id]
+                            for sub_group_id in self._reflow_device_sub_groups)
+            device_note = f"; {on_device} elements step on the device" if on_device else ""
             logger.info(f"Reflow commits {fused} of {sum(counts)} optimizer elements during backward and "
                         f"{fused_clipped} in the final pass of a clipped step; Persist covers the rest "
-                        f"(persist_ratio={backward}, persist_ratio_clipped={clipped}).")
+                        f"(persist_ratio={backward}, persist_ratio_clipped={clipped}){device_note}.")
 
     def _reflow_plan_boundaries(self, counts, ratio, search):
         total = sum(counts)
@@ -1668,7 +1760,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 grad_for_norm = grad_buffer.to(get_accelerator().current_device_name(), non_blocking=True)
                 self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(grad_for_norm)
             self._pending_grad_ready = True
-            if not self._swappable_optimizer_subgroup(sub_group_id):
+            if (sub_group_id not in self._reflow_device_sub_groups
+                    and not self._swappable_optimizer_subgroup(sub_group_id)):
                 # Checkpointed gradients with a final norm have no backward or norm computation left
                 # to overlap here. Use the final scale for their first Ready if clipping is enabled.
                 if has_boundary_norm and self.clip_grad > 0.:
@@ -2243,13 +2336,30 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
             self._optimizer_states_and_gradient_swap_out(sub_group_id, timer_names)
 
+    def _reflow_step_device_sub_groups(self, scaled_global_grad_norm):
+        """Step the sub-groups kept on the device (``offload_optimizer.ratio`` below 1) as ZeRO-Offload does.
+
+        Their gradients accumulated in the model dtype in a slot on the device. Each sub-group takes the base path
+        from there: the gradient promoted to the master dtype, the step's factor applied in place, the torch Adam
+        step of ``_optimizer_step`` and the copy of the master into the low-precision partition. The kernels queue
+        on the compute stream, so they run while the pool finishes the Ready work and before the next forward
+        reads the partitions. Neither Ready nor Persist touches these sub-groups."""
+        for sub_group_id in self._reflow_device_sub_groups:
+            master = self.fp32_partitioned_groups_flat[sub_group_id]
+            gradient = self._cpu_grad_double_buffers[sub_group_id][self._active_grad_buffer_idx]
+            master.grad = gradient.to(dtype=master.dtype, copy=True)
+            self.unscale_and_clip_grads(sub_group_id, scaled_global_grad_norm)
+            self._optimizer_step(sub_group_id)
+            self._reassign_or_swap_out_partitioned_parameters(sub_group_id)
+            master.grad = None
+
     def _bucketwise_run_full_partition_updates(self, combined_scale, param_ids=None, rescale=False):
         # An earlier H2D can still read the pinned output that the new Ready kernels will overwrite.
         if param_ids is None or self._reflow_modified_gradient_ids:
             for event in self._coalesce_bucketwise_h2d_events():
                 event.synchronize()
 
-        for sub_group_id in range(len(self.fp16_groups)):
+        for sub_group_id in self._reflow_cpu_sub_groups:
             if self._swappable_optimizer_subgroup(sub_group_id):
                 continue  # nvme optimizer subgroups are handled in _nvme_optimizer_step_subgroups
             full_ranges = []
@@ -2496,6 +2606,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 if self._reflow_modified_gradient_ids:
                     self._bucketwise_wait_inflight_updates()
                 self._bucketwise_run_full_partition_updates(combined_scale=combined_scale, param_ids=ready_after_norm)
+        if self._reflow_device_sub_groups:
+            # torch Adam steps the sub-groups kept on the device while the pool finishes the Ready work.
+            self._reflow_step_device_sub_groups(scaled_global_grad_norm)
 
         timer_names = set()
         # Param updates already ran bucketwise during backward; here we only commit per-group
@@ -2512,15 +2625,15 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # it now with the state swapped in around it, before committing step counters / the async loop.
         if self.swap_optimizer:
             self._nvme_optimizer_step_subgroups(combined_scale, timer_names)
-        if len(self._bucketwise_group_target_step) < len(self.fp16_groups):
-            for sub_group_id in range(len(self.fp16_groups)):
+        cpu_sub_groups = self._reflow_cpu_sub_groups
+        if len(self._bucketwise_group_target_step) < len(cpu_sub_groups):
+            for sub_group_id in cpu_sub_groups:
                 if not self._swappable_optimizer_subgroup(sub_group_id):
                     self._ensure_bucketwise_group_step(sub_group_id)
         self._bucketwise_commit_group_steps()
         # The commits submitted below overlap the next forward until its backward starts.
         self._state_commit_overlaps_forward = True
-        resident_groups = (i for i in reversed(range(len(self.fp16_groups)))
-                           if not self._swappable_optimizer_subgroup(i))
+        resident_groups = (i for i in reversed(cpu_sub_groups) if not self._swappable_optimizer_subgroup(i))
         self._submit_state_updates(resident_groups, combined_scale)
         # The next window's first pool task closes the gap this commit can use.
         self._reflow_window_first_task_at = None
