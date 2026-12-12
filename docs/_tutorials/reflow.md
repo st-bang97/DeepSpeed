@@ -85,6 +85,10 @@ With `gradient_clipping: 1.0` in the same setup, Reflow's optimizer step average
 - Not supported with `super_offload`, ZenFlow, DeepCompile, the Muon optimizer, or `managed_gradient_accumulation: false`. The first four are rejected at initialization.
 - Muon support needs to be implemented in the future. Reflow's CPU step applies its Adam/Lion kernels to every subgroup, so Muon's orthogonalized update needs its own path through the two-phase step.
 - Per-parameter ZeRO-3 partition groups (for example AutoEP expert parallelism) run, but this combination is not validated and may produce wrong results. Reflow logs a warning when it sees such parameters.
+- Adam/AdamW and Lion only. Any other optimizer, set in the config or passed by the client, is rejected at `deepspeed.initialize`. `torch_adam: true` and client PyTorch `Adam`/`AdamW` are remapped to `ReflowCPUAdam` and train with DeepSpeed's CPU Adam arithmetic.
+- Change the learning rate, betas, `eps` or weight decay before backward, not between backward and `engine.step()`: Ready reads them when the gradients arrive and Persist reads them inside `step()`, and nothing reconciles the two. Schedulers that the engine steps after `optimizer.step()` are unaffected.
+- `offload_states()` is not supported. `safe_get_full_grad` and `safe_set_full_grad` are not supported either; the local gradient APIs and `safe_update_full_grad_vectorized` are.
+- Verified bit for bit against ZeRO-Offload on two GPUs: the default configuration, `zero_hpz_partition_size: 2`, `gradient_accumulation_steps: 2`, `engine.compile()`, `torch_adam: true`, `zero_quantized_weights`. Not verified: NVMe offload, non-CUDA accelerators (they always take the OpenMP path), the hybrid engine, and per-parameter partition groups.
 - Each subgroup keeps a double half-precision gradient buffer on the CPU by default. A single-buffer mode (`REFLOW_SINGLE_GRAD_BUFFER=1`) exists but is not fully implemented yet; runs it does not support fall back to the double buffer with a warning.
 
 ## Questions and maintenance

@@ -85,8 +85,8 @@ def maybe_remap_client_optimizer(engine: "DeepSpeedEngine", optimizer):
     if optimizer_type not in (DeepSpeedCPUAdam, DeepSpeedCPULion, torch.optim.Adam, torch.optim.AdamW):
         raise ZeRORuntimeException(
             f"Reflow cannot remap the client optimizer {name} without changing its update rule. "
-            "Pass a DeepSpeedCPUAdam / torch AdamW / DeepSpeedCPULion, or set the optimizer in the "
-            "DeepSpeed config.")
+            "Reflow runs Adam/AdamW and Lion only: set one of them in the DeepSpeed config, pass a "
+            "DeepSpeedCPUAdam / torch Adam(W) / DeepSpeedCPULion, or drop the reflow block.")
     scheduler = engine.client_lr_scheduler
     if scheduler is not None and getattr(scheduler, "optimizer", None) is optimizer:
         raise ZeRORuntimeException("Reflow cannot remap a client optimizer already bound to an LR scheduler. "

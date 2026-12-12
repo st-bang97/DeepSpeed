@@ -11,7 +11,10 @@ For the design and evaluation, see the [ASPLOS 2027 paper](https://dl.acm.org/do
 
 **Optimizer support:** Adam/AdamW (`ReflowCPUAdam`) and Lion (`ReflowCPULion`). Lion keeps a single
 momentum tensor (`exp_avg`) — no second moment, no `eps`, no bias correction — so its offloaded state
-is half of Adam's; everything else in the pipeline below is identical.
+is half of Adam's; everything else in the pipeline below is identical. Any other optimizer, set in the
+config or passed by the client (Adagrad, Lamb, OneBit, ...), is rejected at `deepspeed.initialize`. A
+config `torch_adam: true` or a client PyTorch `Adam`/`AdamW` is remapped to `ReflowCPUAdam`, so it trains
+with DeepSpeed's CPU Adam arithmetic rather than PyTorch's.
 
 **Precision support:** FP16/BF16 model parameters and gradients with FP32 master weights and optimizer
 states. FP32 model parameters, `torch_autocast`, low-precision master weights/states, and
@@ -179,6 +182,20 @@ runs Adam/Lion kernels on every subgroup and would drop Muon's orthogonalized up
 needs to be implemented in the future. The
 Reflow kernels need a CPU Adam/Lion build with AVX2 or AVX-512; other builds raise an error when the
 optimizer is created. To fall back to plain ZeRO-Offload, drop the `reflow` block.
+
+Hyperparameters are read when a gradient arrives. Ready computes a range's low-precision weights with the
+`lr`, `betas`, `eps` and `weight_decay` its parameter group holds during backward; Persist commits the
+master and moments with the values the group holds inside `step()`. Changing them between backward and
+`step()` makes that step's weights and master disagree (ZeRO-Offload applies the new values to both), and
+nothing detects it. DeepSpeed's engine steps the LR scheduler after `optimizer.step()`, so schedulers driven
+by the engine, HF Trainer or Megatron are unaffected. `offload_states()` and the full-gradient accessors
+(`safe_get_full_grad`, `safe_set_full_grad`) raise `NotImplementedError` under Reflow; the local gradient
+APIs and `safe_update_full_grad_vectorized` work. Checked against ZeRO-Offload with the same seeds on two
+GPUs (six steps; bit-identical losses, parameters and optimizer state): the default configuration,
+`zero_hpz_partition_size: 2`, `gradient_accumulation_steps: 2`, `engine.compile()`, `torch_adam: true`
+(identical to DeepSpeed CPU Adam, not to PyTorch Adam), and `zero_quantized_weights`. Not verified: NVMe offload (the test host
+lost its NVMe), non-CUDA accelerators (always on the OpenMP path), the hybrid engine, and per-parameter
+partition groups.
 
 Per-parameter ZeRO-3 partition groups (e.g. AutoEP expert parallelism) run, and the grad-norm
 reduction follows each subgroup's partition and expert-parallel groups like the base optimizer, but
