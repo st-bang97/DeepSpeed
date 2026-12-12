@@ -38,9 +38,6 @@ _FUSED_BOUNDARY_ALIGN = 128
 # The block the fused kernel checks for finite gradients and logs as committed (kReflowCommitBlockElems). A flush cut
 # into tasks for several worker teams is cut on this grid, so the pieces log and round like one pass.
 _COMMIT_BLOCK_ELEMS = 1 << 16
-# Pieces per team a flush is cut into: enough for the teams to balance a flush among themselves as they pick pieces
-# up, few enough that the task hand-offs stay a small share of a piece's time.
-_TEAM_OVERSUBSCRIPTION = 4
 # ready_preview="adaptive": consecutive steps with discarded previews before backward stops running Ready.
 # A discarded preview costs backward about a fifth of what a missing one costs step(), so a short run of
 # clipped steps is not enough reason to stop.
@@ -2073,20 +2070,18 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         return future
 
     def _reflow_split_work(self, work_item):
-        """Cut a flush into work items of about equal cost for the optimizer worker teams.
+        """Cut a flush into one work item per optimizer worker team.
 
-        With several teams (``bucketwise_cores_per_worker``) a flush was one task on one team, and a backward that
-        produces fewer flushes than there are teams left the other teams idle. The flush is cut into a few pieces
-        per team, weighted by the bytes each element's pass moves (a fused commit costs more than a params-only
-        Ready), so the teams stay busy until the flush ends and a team with fewer cores takes fewer pieces; every
-        cut sits on the kernel grid of its segment, so the pieces round and log exactly like one pass (see
-        ``reflow_utils.split_flush_by_cost``). The single-team path, which batches on the native engine, is not cut.
+        With several teams (``bucketwise_cores_per_worker``) a flush is one task on one team, and a backward that
+        produces fewer flushes than there are teams leaves the other teams idle. Cutting the flush on commit-block
+        boundaries gives every team a share of it; the pieces round and log exactly like one pass over the range
+        (see ``reflow_utils.split_ranges_evenly``). The single-team path, which batches on the native engine, is
+        not cut.
         """
         teams = len(self._bucketwise_worker_cpu_affinity_masks or ())
         if teams <= 1:
             return [work_item]
-        pieces = reflow_utils.split_flush_by_cost(work_item["ranges"], work_item["fused_from"], work_item["committed"],
-                                                  teams, _TEAM_OVERSUBSCRIPTION, _COMMIT_BLOCK_ELEMS)
+        pieces = reflow_utils.split_ranges_evenly(work_item["ranges"], teams, _COMMIT_BLOCK_ELEMS)
         if len(pieces) == 1:
             return [work_item]
         events, fused_from = work_item["range_events"], work_item["fused_from"]

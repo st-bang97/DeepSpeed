@@ -799,7 +799,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| By default one optimizer worker uses the CPUs assigned to the rank after the main-thread reservation. A positive integer splits each NUMA-local group into worker teams with at most that many CPU IDs; each flush of Ready work is then cut into a few pieces of equal cost per team. | `null` |
+| By default one optimizer worker uses the CPUs assigned to the rank after the main-thread reservation. A positive integer splits each NUMA-local group into worker teams with at most that many CPU IDs; each flush of Ready work is then cut into one task per team. | `null` |
 
 ***h2d_chunk_size_mib*** (positive integer)
 

@@ -163,37 +163,26 @@ def test_plan_cpu_core_layout_divides_the_host_unless_bound_to_the_gpu_node(monk
     assert [cores for cores, _ in local] == [set(nodes[1][:4]), set(nodes[1][4:])]
 
 
-@pytest.mark.parametrize(("ranges", "fused_from", "committed", "teams", "oversubscription", "expected"), [
-    ([(0, 1024)], None, (), 2, 1, [[(0, 512)], [(512, 512)]]),
-    ([(0, 1024)], 512, (), 2, 1, [[(0, 640)], [(640, 384)]]),
-    ([(0, 1024)], 0, [(256, 256)], 2, 1, [[(0, 512)], [(512, 512)]]),
-    ([(0, 5120)], None, (), 2, 4, [[(640 * i, 640)] for i in range(8)]),
-    ([(0, 5120)], None, (), 16, 4, [[(320 * i, 320)] for i in range(16)]),
-    ([(0, 100)], None, (), 4, 4, [[(0, 100)]]),
-    ([(0, 128), (1000, 128), (2000, 128), (3000, 128)], None, (), 2, 1, [[(0, 128),
-                                                                          (1000, 128)], [(2000, 128), (3000, 128)]]),
-],
-                         ids=[
-                             "ready", "fused-heavier", "rescale-merged", "oversubscribed", "one-block-per-team",
-                             "below-a-block", "whole-ranges"
-                         ])
-def test_split_flush_by_cost_cuts_on_each_segments_grid(ranges, fused_from, committed, teams, oversubscription,
-                                                        expected):
-    """Pieces of about equal cost (a fused element costs 28 bytes, a Ready one 16), cut on the commit-block grid
-    of a fused or rescaled segment and on the SIMD lanes of a Ready one, nothing lost or reordered."""
-    block, lane = 128, 16
-    result = reflow_utils.split_flush_by_cost(ranges, fused_from, committed, teams, oversubscription, block, lane)
+@pytest.mark.parametrize(
+    ("ranges", "pieces", "expected"),
+    [
+        ([(0, 10)], 4, [[(0, 10)]]),
+        ([(0, 300)], 2, [[(0, 128)], [(128, 172)]]),
+        ([(0, 300)], 3, [[(0, 128)], [(128, 172)]]),  # a 44-element third piece is below one block
+        ([(0, 300)], 8, [[(0, 128)], [(128, 172)]]),
+        ([(0, 1000)], 4, [[(0, 256)], [(256, 256)], [(512, 256)], [(768, 232)]]),
+        ([(5, 200), (1000, 100)], 2, [[(5, 128)], [(133, 72), (1000, 100)]]),
+        ([(5, 50), (100, 50), (200, 50), (300, 50)], 2, [[(5, 50), (100, 50), (200, 50), (300, 50)]]),
+        ([(0, 70000), (70000, 70000), (140000, 70000)], 3, [[(0, 70000)], [(70000, 70000)], [(140000, 70000)]]),
+    ])
+def test_split_ranges_evenly_cuts_on_the_block_grid(ranges, pieces, expected):
+    """Pieces are about equal, a range is cut only at multiples of the block from its own start, nothing is lost."""
+    result = reflow_utils.split_ranges_evenly(ranges, pieces, 128)
     assert [sub for sub, _ in result] == expected
-    segments = [(start, count, kind, index) for index, (offset, size) in enumerate(ranges)
-                for start, count, kind in reflow_utils.split_ready_range(offset, size, fused_from, committed)]
     for sub, parents in result:
         for (offset, size), parent in zip(sub, parents):
             start, length = ranges[parent]
-            assert start <= offset and offset + size <= start + length
-            # Every cut lies on the grid of the segment it falls in.
-            for seg_start, seg_count, kind, _ in segments:
-                if seg_start <= offset < seg_start + seg_count:
-                    assert (offset - seg_start) % (lane if kind == "ready" else block) == 0
+            assert start <= offset and offset + size <= start + length and (offset - start) % 128 == 0
     flat = [piece for sub, _ in result for piece in sub]
     assert reflow_utils.merge_contiguous_ranges(flat) == reflow_utils.merge_contiguous_ranges(ranges)
     assert sum(size for _, size in flat) == sum(size for _, size in ranges)

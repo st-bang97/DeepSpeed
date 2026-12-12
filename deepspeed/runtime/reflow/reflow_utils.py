@@ -555,65 +555,42 @@ def clip_range_to_valid_partition(valid_partition_element_count, dest_offset, nu
     return (int(dest_offset), int(clipped_num_elements))
 
 
-# Bytes an element moves in each pass of the Ready kernels: the cost a flush is cut by.
-READY_PASS_BYTES = {"ready": 16, "fused": 28, "rescale": 28}
+def split_ranges_evenly(ranges, pieces, align):
+    """Cut sorted, disjoint ``(offset, size)`` ranges into up to ``pieces`` lists of about equal element counts.
 
-
-def split_flush_by_cost(ranges, fused_from, committed, teams, oversubscription, block, lane=128, min_blocks=4):
-    """Cut a flush's sorted, disjoint ``(offset, size)`` ranges into pieces of about equal cost for ``teams``.
-
-    An element costs the bytes its pass moves (``READY_PASS_BYTES``; ``split_ready_range`` names the pass).
-    The flush is cut into up to ``oversubscription`` pieces per team of at least ``min_blocks`` blocks of cost
-    each, so the teams that pick pieces up as they free stay busy until the flush ends and a team with fewer
-    cores simply takes fewer pieces; a flush too small for that is cut into one block per team instead, so every
-    team still gets a share, and a flush below one block stays whole. A cut inside a segment sits on that
-    segment's kernel grid: a multiple of ``block`` elements from the segment's start for a fused or rescaled
-    segment (its commit blocks), of ``lane`` for a params-only one (its SIMD lanes), so every piece's kernels
-    round and log like one pass over the segment. Returns ``[(sub_ranges, parents)]`` with ``parents`` the index
-    in ``ranges`` of every sub-range; contiguous sub-ranges of one range are merged back.
+    A range is cut only at multiples of ``align`` elements from its own start and no piece is smaller than
+    ``align`` (except for the tail a range had anyway), so every kernel of a piece sees the SIMD lanes and the
+    commit blocks where one pass over the whole range would have had them. Returns ``[(sub_ranges, parents)]``
+    with ``parents`` the index in ``ranges`` of every sub-range.
     """
-    segments = [(start, count, kind, index) for index, (offset, size) in enumerate(ranges)
-                for start, count, kind in split_ready_range(offset, size, fused_from, committed)]
-    total = sum(count * READY_PASS_BYTES[kind] for _, count, kind, _ in segments)
-    blocks = total // (block * READY_PASS_BYTES["ready"])
-    pieces = min(teams * oversubscription, blocks // min_blocks)
-    if pieces < teams:
-        pieces = min(teams, blocks)
-    if pieces <= 1:
+    total = sum(size for _, size in ranges)
+    pieces = max(1, min(pieces, total // align))
+    if pieces == 1:
         return [(list(ranges), list(range(len(ranges))))]
-    target = total / pieces
+    target = -(-total // pieces)
     out, current, parents, filled = [], [], [], 0
 
     def close():
         nonlocal current, parents, filled
-        merged, merged_parents = [], []
-        for (offset, size), parent in zip(current, parents):
-            if merged and merged_parents[-1] == parent and merged[-1][0] + merged[-1][1] == offset:
-                merged[-1] = (merged[-1][0], merged[-1][1] + size)
-            else:
-                merged.append((offset, size))
-                merged_parents.append(parent)
-        out.append((merged, merged_parents))
+        out.append((current, parents))
         current, parents, filled = [], [], 0
 
-    for start, count, kind, index in segments:
-        weight = READY_PASS_BYTES[kind]
-        align = lane if kind == "ready" else block
+    for index, (offset, size) in enumerate(ranges):
         done = 0
-        while done < count:
-            remaining = count - done
+        while done < size:
+            remaining = size - done
             take = remaining
-            if remaining * weight > target - filled and len(out) < pieces - 1:
-                # Cut at the grid point nearest to the piece's target; a piece that cannot take another grid
-                # step without overshooting closes, an empty piece takes at least one step.
-                cut = int(round((target - filled) / weight / align)) * align
-                if cut <= 0 and current:
+            if remaining > target - filled and len(out) < pieces - 1:
+                # Cut at the aligned point nearest to the piece's target; a piece that cannot take another
+                # block without overshooting closes, an empty piece takes at least one block.
+                cut = (target - filled + align // 2) // align * align
+                if cut == 0 and current:
                     close()
                     continue
                 take = min(max(cut, align), remaining)
-            current.append((start + done, take))
+            current.append((offset + done, take))
             parents.append(index)
-            filled += take * weight
+            filled += take
             done += take
             if filled >= target and len(out) < pieces - 1:
                 close()
