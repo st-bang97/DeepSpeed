@@ -82,6 +82,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_search = None
         self._reflow_search_clipped = None
         self._reflow_last_step_clipped = False
+        # The hyperparameters each group's Ready used in this window; step() checks them against the group.
+        self._reflow_window_hyperparams = {}
+        self._reflow_hyperparams_changed = False
+        self._reflow_hyperparams_changed_steps = 0
+        self._reflow_hyperparams_warned = False
         # These attributes must exist before super().__init__ runs: the parent constructor
         # calls initialize_optimizer_states, which sizes the Reflow gradient slots.
         self._cpu_grad_double_buffers = []
@@ -1051,6 +1056,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
     def reset_cpu_buffers(self):
         super().reset_cpu_buffers()
         self._reflow_window_grad_ids.clear()
+        self._reflow_window_hyperparams.clear()
+        self._reflow_hyperparams_changed = False
         self._reflow_boundary_grad_ids.clear()
         self._reflow_checkpoint_visits.clear()
         self._reflow_modified_gradient_ids.clear()
@@ -1111,6 +1118,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         ]
         # The master is the pre-step weight again before it is cast back onto the GPU params.
         self._reflow_rollback_all_committed()
+        self._reflow_window_hyperparams.clear()
+        self._reflow_hyperparams_changed = False
         self._reflow_in_overflow_cleanup = True
         try:
             super()._overflow_clean_up(prev_scale)
@@ -1718,6 +1727,47 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             self._bucketwise_drain_enq_executor()
             enqueue_all()
 
+    @staticmethod
+    def _reflow_group_hyperparams(group):
+        """The values of a parameter group that the Ready and Persist kernels read."""
+        beta1, beta2 = group["betas"]
+        return (group["lr"], (beta1, beta2), group["weight_decay"], group.get("eps", 0.0),
+                group.get("bias_correction", True), group.get("maximize", False))
+
+    def _reflow_hyperparams_changed_since_backward(self):
+        """Whether a Ready of this window used other hyperparameters than its parameter group holds now.
+
+        Ready reads a group's learning rate, betas, eps, weight decay, bias correction and maximize when its
+        gradients arrive during backward; ZeRO-Offload reads them inside ``step()``. A schedule applied between
+        backward and ``step()`` leaves the previews on the old values, so ``step()`` computes every range again
+        with the new ones, as it does when the gradient scale changes.
+        """
+        if self._reflow_hyperparams_changed:
+            return True
+        groups = self.optimizer.param_groups
+        return any(
+            self._reflow_group_hyperparams(groups[group_id]) != hyperparams
+            for group_id, hyperparams in self._reflow_window_hyperparams.items())
+
+    def _reflow_discard_hyperparams_previews(self):
+        """Undo what this window's fused commits wrote with the old hyperparameters, and warn once."""
+        self._reflow_hyperparams_changed_steps += 1
+        if not self._reflow_hyperparams_warned:
+            self._reflow_hyperparams_warned = True
+            groups = self.optimizer.param_groups
+            changed = next(((group_id, old, self._reflow_group_hyperparams(groups[group_id]))
+                            for group_id, old in self._reflow_window_hyperparams.items()
+                            if self._reflow_group_hyperparams(groups[group_id]) != old), None)
+            detail = "" if changed is None else f" (group {changed[0]}: {changed[1]} -> {changed[2]})"
+            if dist.get_rank() == 0:
+                logger.warning(f"Reflow: optimizer hyperparameters changed between backward and step(){detail}. "
+                               "Every range of such a step is computed again inside step() with the new values, "
+                               "so its Ready overlapped backward for nothing; change them before backward to keep "
+                               "the overlap. Reported once.")
+        # The final pass commits again with the new hyperparameters; its jobs replace these.
+        self._reflow_rollback_all_committed()
+        self._reflow_fused_jobs.clear()
+
     def _reflow_note_preview_outcome(self, discarded):
         """Decide whether the next backward runs Ready, from how the previews of the recent steps ended.
 
@@ -2022,8 +2072,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             target_step = self._ensure_bucketwise_group_step(sub_group_id)
             if target_step is None:
                 return None
-            group = self.optimizer.param_groups[self.sub_group_to_group_id[sub_group_id]]
-            beta1, beta2 = group["betas"]
+            group_id = self.sub_group_to_group_id[sub_group_id]
+            hyperparams = self._reflow_group_hyperparams(self.optimizer.param_groups[group_id])
+            if self._reflow_window_hyperparams.setdefault(group_id, hyperparams) != hyperparams:
+                self._reflow_hyperparams_changed = True
+            lr, betas, weight_decay, eps, bias_correction, maximize = hyperparams
             grad_buffer_index = self._pending_grad_buffer_idx if use_pending_buffer else self._active_grad_buffer_idx
             # A checkpoint or a replay of an edited gradient can still own unpublished weights.
             stage_copy = (sub_group_id in self._pending_checkpoint_groups
@@ -2043,12 +2096,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 "last_copy_event": last_copy_event,
                 "cancel_version": self._bucketwise_cancel_version,
                 "target_step": target_step,
-                "lr": group["lr"],
-                "betas": (beta1, beta2),
-                "weight_decay": group["weight_decay"],
-                "eps": group.get("eps", 0.0),
-                "bias_correction": group.get("bias_correction", True),
-                "maximize": group.get("maximize", False),
+                "lr": lr,
+                "betas": betas,
+                "weight_decay": weight_decay,
+                "eps": eps,
+                "bias_correction": bias_correction,
+                "maximize": maximize,
                 "fused_from": (self._reflow_fused_from_clipped if rescale else self._reflow_fused_from)[sub_group_id],
                 "commit_log": None,
                 "committed": (),
@@ -2404,12 +2457,18 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         combined_scale = float(self._combined_grad_scale(scaled_global_grad_norm))
 
         scale_changed = combined_scale != preview_scale
-        self._reflow_last_step_clipped = scale_changed
-        self._reflow_note_preview_outcome(scale_changed)
-        if scale_changed:
-            # Clipping and dynamic scale growth both invalidate old-scale previews. Join
-            # started work before the final pass fences H2D and reuses its pinned output.
+        hyperparams_changed = self._reflow_hyperparams_changed_since_backward()
+        previews_stale = scale_changed or hyperparams_changed
+        self._reflow_last_step_clipped = previews_stale
+        self._reflow_note_preview_outcome(previews_stale)
+        if previews_stale:
+            # Clipping, dynamic scale growth and a hyperparameter change between backward and step() all
+            # invalidate the previews. Join started work before the final pass fences H2D and reuses its
+            # pinned output. Spans committed at the preview scale move to the final scale in that pass; spans
+            # committed with the old hyperparameters are rolled back first and committed again.
             self._bucketwise_wait_inflight_updates(discard_queued=True)
+            if hyperparams_changed:
+                self._reflow_discard_hyperparams_previews()
             self._bucketwise_run_full_partition_updates(combined_scale=combined_scale, rescale=True)
         else:
             if not flushed_before_norm:

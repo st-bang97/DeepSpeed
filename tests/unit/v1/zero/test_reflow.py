@@ -821,6 +821,73 @@ class TestReflowMultipleOptimizerGroupsMatchZeroOffload(DistributedTest):
             assert torch.equal(got, want), f"fp32 param {index} differs"
 
 
+@pytest.mark.parametrize("gradient_clipping, persist_ratio", [(0.0, 1.0), (0.0, 0.5), (1.0, 1.0)])
+@needs_gpu_accelerator
+class TestReflowHyperparametersChangedBetweenBackwardAndStep(DistributedTest):
+    world_size = [1, 2]
+
+    def test_step_recomputes_with_the_new_values(self, gradient_clipping, persist_ratio):
+        """A schedule applied after backward and before step(): ZeRO-Offload reads the new values inside step(),
+        Reflow's previews used the old ones, so step() has to compute every range again with the new values."""
+        skip_if_reflow_training_unsupported("adam")
+        hidden_dim = 1024
+        torch.manual_seed(1234)
+        initial_model = SimpleModel(hidden_dim=hidden_dim, nlayers=2)
+        batches = make_batches(hidden_dim, count=4)
+
+        def run(reflow):
+            model = copy.deepcopy(initial_model)
+            config = get_offload_clip_config(reflow, gradient_clipping)
+            # Several reduce buckets per layer, so Ready previews run during backward on every rank.
+            config["zero_optimization"]["reduce_bucket_size"] = 200000
+            if reflow:
+                config["zero_optimization"]["reflow"]["persist_ratio"] = persist_ratio
+            engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+            try:
+                losses = []
+                for step, (inputs, labels) in enumerate(batches):
+                    loss = engine(inputs, labels)
+                    engine.backward(loss)
+                    if reflow:
+                        # The last bucket's Ready is built on the enqueue thread; make sure every preview of
+                        # this step saw the old values before the schedule changes them.
+                        engine.optimizer._bucketwise_drain_enq_executor()
+                    for group in engine.optimizer.param_groups:
+                        group["lr"] = 0.1 * 0.5**(step + 1)
+                        group["weight_decay"] = 0.01 * (step + 1)
+                    engine.step()
+                    losses.append(loss.detach().clone())
+                params = list(engine.module.parameters())
+                return {
+                    "losses": losses,
+                    "fp32_params": [safe_get_full_fp32_param(p).clone() for p in params],
+                    "exp_avg": [safe_get_full_optimizer_state(p, "exp_avg").clone() for p in params],
+                    "exp_avg_sq": [safe_get_full_optimizer_state(p, "exp_avg_sq").clone() for p in params],
+                    "skipped_steps": engine.skipped_steps,
+                    "fused": reflow and any(start is not None for start in engine.optimizer._reflow_fused_from),
+                    "changed_steps": getattr(engine.optimizer, "_reflow_hyperparams_changed_steps", 0),
+                }
+            finally:
+                engine.destroy()
+
+        expected = run(reflow=False)
+        actual = run(reflow=True)
+        # Every step changed the values after its backward, and fused commits ran when the share asked for them.
+        assert actual["changed_steps"] == len(batches)
+        assert actual["fused"] == (persist_ratio < 1.0)
+        if actual["fused"]:
+            # Rolling back the commits made with the old values is exact to rounding, not bit for bit.
+            tolerance = (1e-5, 1e-6)
+            assert_collected_close(expected, actual, {
+                "losses": (1e-3, 1e-3),
+                "fp32_params": tolerance,
+                "exp_avg": tolerance,
+                "exp_avg_sq": tolerance
+            })
+        else:
+            assert_collected_equal(expected, actual, keys=("losses", "fp32_params", "exp_avg", "exp_avg_sq"))
+
+
 @needs_gpu_accelerator
 class TestReflowSharedOptimizerWorker(DistributedTest):
     world_size = 1

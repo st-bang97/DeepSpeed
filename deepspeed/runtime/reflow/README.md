@@ -185,17 +185,20 @@ optimizer is created. To fall back to plain ZeRO-Offload, drop the `reflow` bloc
 
 Hyperparameters are read when a gradient arrives. Ready computes a range's low-precision weights with the
 `lr`, `betas`, `eps` and `weight_decay` its parameter group holds during backward; Persist commits the
-master and moments with the values the group holds inside `step()`. Changing them between backward and
-`step()` makes that step's weights and master disagree (ZeRO-Offload applies the new values to both), and
-nothing detects it. DeepSpeed's engine steps the LR scheduler after `optimizer.step()`, so schedulers driven
-by the engine, HF Trainer or Megatron are unaffected. `offload_states()` and the full-gradient accessors
+master and moments with the values the group holds inside `step()`. A change between backward and `step()`
+would leave that step's weights on the old values and its master on the new ones, so `step()` compares the
+two: when they differ it rolls back what the fused commits wrote, computes every range again with the new
+values (that step has no backward left to overlap) and warns once. The result matches ZeRO-Offload, bit for
+bit without fused commits and within rounding with them. DeepSpeed's engine steps the LR scheduler after
+`optimizer.step()`, so schedulers driven by the engine, HF Trainer or Megatron never pay for this; a schedule
+applied before backward keeps the overlap. `offload_states()` and the full-gradient accessors
 (`safe_get_full_grad`, `safe_set_full_grad`) raise `NotImplementedError` under Reflow; the local gradient
 APIs and `safe_update_full_grad_vectorized` work. Checked against ZeRO-Offload with the same seeds on two
 GPUs (six steps; bit-identical losses, parameters and optimizer state): the default configuration,
 `zero_hpz_partition_size: 2`, `gradient_accumulation_steps: 2`, `engine.compile()`, `torch_adam: true`
-(identical to DeepSpeed CPU Adam, not to PyTorch Adam), and `zero_quantized_weights`. Not verified: NVMe offload (the test host
-lost its NVMe), non-CUDA accelerators (always on the OpenMP path), the hybrid engine, and per-parameter
-partition groups.
+(identical to DeepSpeed CPU Adam, not to PyTorch Adam), and `zero_quantized_weights`. Not verified: NVMe
+offload (the test host lost its NVMe), non-CUDA accelerators (always on the OpenMP path), the hybrid
+engine, and per-parameter partition groups.
 
 Per-parameter ZeRO-3 partition groups (e.g. AutoEP expert parallelism) run, and the grad-norm
 reduction follows each subgroup's partition and expert-parallel groups like the base optimizer, but
