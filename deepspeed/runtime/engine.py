@@ -5304,9 +5304,10 @@ class DeepSpeedEngine(Module):
             dist.barrier()
             if save_latest and self.global_rank == 0:
                 self._write_latest_tag(save_dir, tag)
-        elif self.super_offload():
+        elif self.super_offload() or reflow_engine.reflow_enabled(self):
             # The decoupled writer reads the fp32 weights and Adam state from shared memory, which SuperOffload
-            # updates in the next backward, before step() would commit this save.
+            # updates in the next backward, before step() would commit this save. Reflow's fused commits write the
+            # master and the moments during the next backward too, so it commits the save here as well.
             self._commit_decoupled_checkpoint()
 
         dist.barrier()

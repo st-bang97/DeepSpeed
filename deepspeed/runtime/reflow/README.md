@@ -376,6 +376,10 @@ fell from ~1700 ms to ~120 ms once the bucketwise workers ran concurrently.
   error flag across all ranks and aborts everywhere if a worker failed. Single-rank checkpoints
   need no error collective. Direct `state_dict` and `get_lean_optimizer_state` calls propagate
   local worker errors without adding communication.
+  With the decoupled checkpoint writer (`checkpoint.writer.decoupled`), `save_checkpoint` commits the
+  save before returning, as SuperOffload does: the writer reads the master and the moments from shared
+  memory, and a fused commit of the next backward would overwrite them before the step() that commits
+  saves otherwise.
 
 ---
 
