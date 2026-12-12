@@ -33,31 +33,6 @@ struct ReflowLionOptimizerPair {
 };
 static std::unordered_map<int, ReflowLionOptimizerPair> s_reflow_lion_optimizers;
 
-// Affinity-aware available-core count (falls back to omp_get_num_procs()).
-static unsigned int reflow_lion_get_available_cpu_count()
-{
-#ifdef __linux__
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-
-    if (sched_getaffinity(0, sizeof(cpu_set_t), &cpuset) == 0) {
-        unsigned int count = 0;
-        for (int i = 0; i < CPU_SETSIZE; i++) {
-            if (CPU_ISSET(i, &cpuset)) { count++; }
-        }
-        if (count > 0) { return count; }
-    }
-#endif
-    return omp_get_num_procs();
-}
-
-// Non-positive thread counts use all cores available to this worker.
-static unsigned int reflow_lion_resolve_omp_threads(int num_threads, unsigned int available)
-{
-    if (num_threads > 0) { return std::min(static_cast<unsigned int>(num_threads), available); }
-    return available;
-}
-
 // Half/BFloat16 gradient FP16/BF16-store path (params only, skips state).
 template <typename ds_master_precision_t,
           typename ds_store_precision_t,
@@ -300,9 +275,8 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
         worker_opt = *opt;
     }
     // Honor the worker's CPU affinity to avoid oversubscribing its pinned cores.
-    unsigned int reflow_total_cpus = reflow_lion_get_available_cpu_count();
-    unsigned int reflow_max_omp_threads =
-        reflow_lion_resolve_omp_threads(worker_opt.get_num_threads(), reflow_total_cpus);
+    const unsigned int reflow_max_omp_threads =
+        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
     auto dispatch = [&](auto master, auto half, auto state) {
         using Master = decltype(master);
         using Half = decltype(half);
@@ -351,54 +325,37 @@ int reflow_ds_lion_state_step_halfgrad(int optimizer_id,
                                        float combined_scale,
                                        bool skip_increment_step)
 {
-    unsigned int total_cpus = reflow_lion_get_available_cpu_count();
-    int configured_num_threads =
-        s_reflow_lion_optimizers[optimizer_id].state_opt->get_num_threads();
-    unsigned int max_omp_threads =
-        reflow_lion_resolve_omp_threads(configured_num_threads, total_cpus);
-    int original_num_threads = omp_get_max_threads();
-    omp_set_num_threads(max_omp_threads);
-
     auto params_c = params_fp32.contiguous();
     auto grads_c = grads.contiguous();
     auto exp_avg_c = exp_avg.contiguous();
 
     const size_t param_size = params_c.numel();
-    if (param_size == 0) {
-        omp_set_num_threads(original_num_threads);
-        return 0;
+    if (param_size == 0) { return 0; }
+    reflow_check_halfgrad_types("reflow_ds_lion_state_step_halfgrad", params_c, grads_c, nullptr);
+    std::shared_ptr<Reflow_Lion_Optimizer> opt = s_reflow_lion_optimizers[optimizer_id].state_opt;
+    if (!skip_increment_step) {
+        opt->IncrementStep(step, beta1, beta2);
+        opt->update_state(lr, weight_decay);
     }
-
-    try {
-        reflow_check_halfgrad_types(
-            "reflow_ds_lion_state_step_halfgrad", params_c, grads_c, nullptr);
-        std::shared_ptr<Reflow_Lion_Optimizer> opt =
-            s_reflow_lion_optimizers[optimizer_id].state_opt;
-        if (!skip_increment_step) {
-            opt->IncrementStep(step, beta1, beta2);
-            opt->update_state(lr, weight_decay);
-        }
-        // state_opt keeps its default skip-store flags (false, false) -> commits master + momentum.
-        auto dispatch = [&](auto master, auto half, auto state) {
-            using Master = decltype(master);
-            using Half = decltype(half);
-            using State = decltype(state);
-            opt->Step_8_State_HalfGrad<Master, Half, State>(params_c.data_ptr<Master>(),
-                                                            grads_c.data_ptr<Half>(),
-                                                            exp_avg_c.data_ptr<State>(),
-                                                            param_size,
-                                                            combined_scale);
-        };
-        reflow_dispatch_types("reflow_ds_lion_state_step_halfgrad",
-                              params_c.scalar_type(),
-                              grads_c.scalar_type(),
-                              exp_avg_c.scalar_type(),
-                              dispatch);
-    } catch (...) {
-        omp_set_num_threads(original_num_threads);
-        throw;
-    }
-    omp_set_num_threads(original_num_threads);
+    // Honor the worker's CPU affinity to avoid oversubscribing its pinned cores.
+    ReflowOmpThreadScope threads(
+        reflow_resolve_omp_threads(opt->get_num_threads(), reflow_get_available_cpu_count()));
+    // state_opt keeps its default skip-store flags (false, false) -> commits master + momentum.
+    auto dispatch = [&](auto master, auto half, auto state) {
+        using Master = decltype(master);
+        using Half = decltype(half);
+        using State = decltype(state);
+        opt->Step_8_State_HalfGrad<Master, Half, State>(params_c.data_ptr<Master>(),
+                                                        grads_c.data_ptr<Half>(),
+                                                        exp_avg_c.data_ptr<State>(),
+                                                        param_size,
+                                                        combined_scale);
+    };
+    reflow_dispatch_types("reflow_ds_lion_state_step_halfgrad",
+                          params_c.scalar_type(),
+                          grads_c.scalar_type(),
+                          exp_avg_c.scalar_type(),
+                          dispatch);
     return 0;
 }
 

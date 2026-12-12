@@ -600,6 +600,46 @@ inline void reflow_ready_loop(size_t size,
 // ---- Shared by the Adam and Lion Ready entry points
 // -------------------------------------------------
 
+// Affinity-aware available-core count (falls back to the OpenMP processor count).
+inline unsigned int reflow_get_available_cpu_count()
+{
+#ifdef __linux__
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    if (sched_getaffinity(0, sizeof(cpu_set_t), &cpuset) == 0) {
+        unsigned int count = 0;
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            if (CPU_ISSET(i, &cpuset)) { count++; }
+        }
+        if (count > 0) { return count; }
+    }
+#endif
+#ifdef _OPENMP
+    return omp_get_num_procs();
+#else
+    return std::max(1u, std::thread::hardware_concurrency());
+#endif
+}
+
+// Non-positive thread counts use all cores available to this worker.
+inline unsigned int reflow_resolve_omp_threads(int num_threads, unsigned int available)
+{
+    if (num_threads > 0) { return std::min(static_cast<unsigned int>(num_threads), available); }
+    return available;
+}
+
+// The OpenMP thread count of a kernel run on the caller's team, restored when the scope ends, also
+// when the kernel throws.
+struct ReflowOmpThreadScope {
+#ifdef _OPENMP
+    int previous = omp_get_max_threads();
+    explicit ReflowOmpThreadScope(unsigned int threads) { omp_set_num_threads(threads); }
+    ~ReflowOmpThreadScope() { omp_set_num_threads(previous); }
+#else
+    explicit ReflowOmpThreadScope(unsigned int) {}
+#endif
+};
+
 // The gradients are FP16, BF16 or FP32; the master is FP32 or, when the weights are their own
 // low-precision master, of the gradient dtype; the Ready output always has the gradient dtype.
 inline void reflow_check_halfgrad_types(const char* name,
@@ -631,6 +671,7 @@ void reflow_dispatch_types(const char* name,
                            c10::ScalarType state_type,
                            Dispatch dispatch)
 {
+    bool dispatched = false;
 #if defined(__AVX512__) || defined(__AVX256__)
     auto with_master = [&](auto grad, auto state) {
         if (master_type == torch::kFloat32) {
@@ -638,23 +679,23 @@ void reflow_dispatch_types(const char* name,
         } else if (master_type == grad_type) {
             dispatch(grad, grad, state);
         } else {
-            throw std::runtime_error(std::string(name) +
-                                     ": unsupported combination of master/grad/state dtypes");
+            return false;
         }
+        return true;
     };
     if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
-        with_master(c10::Half{}, float{});
+        dispatched = with_master(c10::Half{}, float{});
     } else if (grad_type == torch::kFloat16 && state_type == torch::kFloat16) {
-        with_master(c10::Half{}, c10::Half{});
+        dispatched = with_master(c10::Half{}, c10::Half{});
     } else if (grad_type == torch::kBFloat16 && state_type == torch::kFloat32) {
-        with_master(c10::BFloat16{}, float{});
+        dispatched = with_master(c10::BFloat16{}, float{});
     } else if (grad_type == torch::kBFloat16 && state_type == torch::kBFloat16) {
-        with_master(c10::BFloat16{}, c10::BFloat16{});
+        dispatched = with_master(c10::BFloat16{}, c10::BFloat16{});
     } else if (grad_type == torch::kFloat32 && state_type == torch::kFloat32) {
-        with_master(float{}, float{});
-    } else
+        dispatched = with_master(float{}, float{});
+    }
 #endif
-    {
+    if (!dispatched) {
         throw std::runtime_error(std::string(name) +
                                  ": unsupported combination of master/grad/state dtypes");
     }
@@ -676,12 +717,6 @@ void reflow_run_or_defer(ReflowReadyWork* work,
             destination_offset, threads, output, std::move(inputs), std::move(kernel), ready_event);
         return;
     }
-#ifdef _OPENMP
-    const int previous_threads = omp_get_max_threads();
-    omp_set_num_threads(threads);
+    ReflowOmpThreadScope scope(threads);
     kernel(0, param_size);
-    omp_set_num_threads(previous_threads);
-#else
-    kernel(0, param_size);
-#endif
 }
