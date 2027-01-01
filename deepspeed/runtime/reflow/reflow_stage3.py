@@ -116,9 +116,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_batched_norms = self._reflow_probe_batched_norms()
         self._reflow_commit_logs = []
         self._reflow_fused_jobs = {}
-        # Persist throughput at the full core count and the gap it can use, both running means (gap mode).
+        # A paced commit uses the most recent full-team rate to estimate capacity.
         self._reflow_persist_rate = None
-        self._reflow_persist_gap = None
+        self._reflow_persist_budgets = {False: None, True: None}
         self._copy_event_factory = None
         self._reflow_window_first_task_at = None
         self._reflow_plan_logged = False
@@ -1248,7 +1248,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 self._pin_current_thread(original_cpus)
             elapsed = time.perf_counter() - started
             self._reflow_last_commit = (started, elapsed, cores, persisted)
-            self._reflow_record_persist_rate(persisted, elapsed, cores)
 
         try:
             tail = self._bucketwise_update_executor.submit(commit_all)
@@ -1339,38 +1338,28 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         if self._reflow_fused_enabled:
             self._reflow_plan_fused_window()
 
-    def _reflow_plan_fused_window(self):
-        """Choose the elements whose master and moments commit during the next backward.
+    def _reflow_plan_fused_window(self, clipped=False):
+        """Plan backward before the window opens, or the final pass once its scale is known.
 
-        Persist keeps the lowest offsets of the lowest subgroups: their gradients arrive last, so their Ready
-        has the least backward left to hide behind and stays the shorter params-only pass. The budget is the
-        configured share of the resident elements or, in ``"gap"`` mode, what the commit can finish between
-        step() and the first pool task of the next step. A clipped or rescaled step reruns every range inside
-        step(), with no backward left to overlap, so its final pass has its own share (persist_ratio_clipped).
+        Persist keeps the lowest offsets of the lowest subgroups. Their gradients arrive last,
+        so their Ready has the least backward left to hide behind and stays the shorter
+        params-only pass. A clipped step can use the latest measurement in its final pass.
         """
         counts = self._reflow_fusable_counts
-        backward, clipped = self._reflow_persist_ratios
-        self._reflow_fused_from, fused = self._reflow_plan_boundaries(counts, backward, self._reflow_search)
-        self._reflow_fused_from_clipped, fused_clipped = self._reflow_plan_boundaries(
-            counts, clipped, self._reflow_search_clipped)
-        if (fused or fused_clipped) and not self._reflow_plan_logged:
-            self._reflow_plan_logged = True
-            log_dist(
-                f"Reflow commits {fused} of {sum(counts)} optimizer elements during backward and {fused_clipped} in "
-                f"the final pass of a clipped step; Persist covers the rest (persist_ratio={backward}, "
-                f"persist_ratio_clipped={clipped}).",
-                ranks=[0])
-
-    def _reflow_plan_boundaries(self, counts, ratio, search):
         total = sum(counts)
+        ratio = self._reflow_persist_ratios[clipped]
         if ratio == "search":
+            search = self._reflow_search_clipped if clipped else self._reflow_search
             ratio = search["current"]
-        if ratio != "gap":
-            budget = int(total * ratio)
-        elif self._reflow_persist_gap is None or self._reflow_persist_rate is None:
-            budget = total
+        if ratio == "gap":
+            estimate = self._reflow_persist_budgets[clipped]
+            if estimate is None:
+                # Both passes target the first submission. Borrow a starting estimate
+                # without adding an observation to the other pass's history.
+                estimate = self._reflow_persist_budgets[not clipped]
+            budget = total if estimate is None else int(estimate)
         else:
-            budget = int(self._reflow_persist_gap * self._reflow_persist_rate)
+            budget = int(total * ratio)
         fused_from = [None] * len(counts)
         fused = 0
         for sub_group_id, count in enumerate(counts):
@@ -1380,13 +1369,17 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 fused_from[sub_group_id] = persisted
                 fused += count - persisted
             budget -= persisted
-        return fused_from, fused
-
-    def _reflow_record_persist_rate(self, persisted, elapsed, cores):
-        # What fits the gap is decided at full speed; a paced commit only spreads that work out.
-        pacing = self._reflow_pacing
-        if persisted > 0 and elapsed > 0 and (pacing is None or cores == len(pacing["workers"])):
-            self._reflow_persist_rate = reflow_utils.running_mean(self._reflow_persist_rate, persisted / elapsed)
+        if clipped:
+            self._reflow_fused_from_clipped = fused_from
+        else:
+            self._reflow_fused_from = fused_from
+        if fused and not self._reflow_plan_logged:
+            self._reflow_plan_logged = True
+            phase = "the final pass" if clipped else "backward"
+            log_dist(
+                f"Reflow commits {fused} of {total} optimizer elements during {phase}. "
+                f"Persist covers the rest (share setting: {self._reflow_persist_ratios[clipped]}).",
+                ranks=[0])
 
     @staticmethod
     def _reflow_new_search(candidates=(1.0, 0.5, 0.25, 0.0), probe_steps=2, exploit_steps=100):
@@ -1510,6 +1503,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             running = self._reflow_pool_task_started_at
             busy = self._reflow_pool_busy + (now - running if running is not None else 0.0)
             slack = (now - started) - elapsed - busy
+            if self._reflow_persist_ratios[self._reflow_last_step_clipped] == "gap":
+                # Idle time after the first Ready cannot buy time before its submission.
+                slack = min(slack, self._reflow_window_first_task_at - started - elapsed)
         count = self._reflow_paced_cores(cores, elapsed, slack, len(pacing["workers"]))
         if count != len(self._state_update_cpu_affinity_mask):
             self._state_update_cpu_affinity_mask = set(pacing["workers"][-count:])
@@ -1536,19 +1532,27 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         return min(cores, max_cores)
 
     def _reflow_update_persist_gap(self):
-        # Runs once the previous commit is joined. The gap is the time it had before the pool was needed
-        # again; the commit record is consumed here so a step without a commit does not reuse it.
+        # Estimate capacity before smoothing so a slow commit and the longer forward it
+        # overlaps contribute a single sample. A paced commit keeps the full-team rate.
+        # Credit the previous commit before search consumes its clipping outcome.
+        # Even a preview later discarded by clipping needed the pool at submission.
+        clipped = self._reflow_last_step_clipped
         commit, self._reflow_last_commit = self._reflow_last_commit, None
-        first = self._reflow_window_first_task_at
-        if commit is None:
+        if commit is None or self._reflow_persist_ratios[clipped] != "gap":
             return
-        started = commit[0]
-        if first is None:
-            # No Ready ran during backward (everything flushes at step), so the pool is needed from here on.
-            first = time.perf_counter()
-        if first <= started:
+        started, elapsed, cores, persisted = commit
+        if elapsed is None:
             return
-        self._reflow_persist_gap = reflow_utils.running_mean(self._reflow_persist_gap, first - started)
+        pacing = self._reflow_pacing
+        if persisted and elapsed > 0 and (pacing is None or cores == len(pacing["workers"])):
+            self._reflow_persist_rate = persisted / elapsed
+        if self._reflow_persist_rate is None:
+            return
+        available = max(0., self._reflow_window_first_task_at - started)
+        capacity = min(sum(self._reflow_fusable_counts), available * self._reflow_persist_rate)
+        previous = self._reflow_persist_budgets[clipped]
+        missed = elapsed > available
+        self._reflow_persist_budgets[clipped] = reflow_utils.persist_gap_budget(previous, capacity, missed)
 
     def _reflow_track_fused_job(self, work_item, rescale):
         """Give a work that commits state its window's commit log and remember the step it commits."""
@@ -2186,8 +2190,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 None,
             }
             fused_from = work_item["fused_from"]
-            work_item["commits_state"] = fused_from is not None and any(offset + size > fused_from
-                                                                        for offset, size in submit_ranges)
+            # A larger clipped Persist share cannot undo a preview commit. Its state
+            # still needs rescaling even if the entire subgroup now falls below the boundary.
+            has_preview = rescale and sub_group_id in self._reflow_fused_jobs
+            fuse = fused_from is not None and any(offset + size > fused_from for offset, size in submit_ranges)
+            work_item["commits_state"] = has_preview or fuse
             if work_item["commits_state"]:
                 self._reflow_track_fused_job(work_item, rescale)
 
@@ -2511,6 +2518,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         """
             Not supporting closure.
         """
+        # When backward issued no pool work, step needs the pool now. Measuring after the
+        # join would count time blocked on Persist as extra time available to Persist.
+        if self._reflow_window_first_task_at is None:
+            self._reflow_window_first_task_at = time.perf_counter()
         self._wait_for_accum_gradient()
         self._reflow_pace_persist()
         self._wait_for_pending_state_updates()
@@ -2566,6 +2577,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             self._bucketwise_wait_inflight_updates(discard_queued=True)
             if hyperparams_changed:
                 self._reflow_discard_hyperparams_previews(changed_hyperparams)
+            if self._reflow_fused_enabled:
+                self._reflow_plan_fused_window(clipped=True)
             self._bucketwise_run_full_partition_updates(combined_scale=combined_scale, rescale=True)
         else:
             if not flushed_before_norm:

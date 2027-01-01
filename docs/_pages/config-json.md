@@ -823,13 +823,13 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| Share of the resident optimizer elements (the CPU sub-groups'; with `offload_optimizer.ratio` below 1 the sub-groups on the device are not counted) whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (the default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Applies to Adam; Lion keeps every element on Persist. | `"gap"` |
+| Share of the resident optimizer elements (the CPU sub-groups'; with `offload_optimizer.ratio` below 1 the sub-groups on the device are not counted) whose FP32 master and moments Persist commits after `step()`. The rest commit during backward in the pass that generates their low-precision weights. `"gap"` estimates capacity up to the first optimizer submission or entry to `step()`, leaves 5% headroom on a miss and recovers gradually. `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (the default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Applies to Adam; Lion keeps every element on Persist. | `"gap"` |
 
 ***persist_ratio_clipped***: [number, "gap", "search" or null]
 
 | Description | Default |
 | ----------- | ------- |
-| The share Persist keeps on a step whose final gradient scale differs from the preview (gradient clipping or a loss-scale change). That step reruns every range inside `step()`, with no backward left to overlap, so a smaller share commits more state in that pass. `"search"` searches it separately on clipped steps. `null` uses `persist_ratio`. | `null` |
+| The share Persist keeps on a step whose final gradient scale differs from the preview (gradient clipping or a loss-scale change). That step reruns every range inside `step()`, with no backward left to overlap, so a smaller share commits more state in that pass. `"gap"` tracks a separate budget until the first optimizer submission, even if that preview is later discarded. Only a backward with no submission uses entry to `step()`. `"search"` searches it separately on clipped steps. `null` uses the mode or value of `persist_ratio`. | `null` |
 
 ***ready_preview***: [string]
 

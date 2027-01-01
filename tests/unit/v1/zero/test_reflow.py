@@ -175,9 +175,11 @@ def test_split_ready_range_separates_persisted_committed_and_fresh_pieces():
     assert reflow_utils.split_ready_range(0, 100, 100, ()) == [(0, 100, "ready")]
     assert reflow_utils.split_ready_range(0, 100, 0, ()) == [(0, 100, "fused")]
     committed = [(20, 20), (50, 10), (95, 10)]
-    assert reflow_utils.split_ready_range(10, 90, 30, committed) == [(10, 20, "ready"), (30, 10, "rescale"),
+    assert reflow_utils.split_ready_range(10, 90, 30, committed) == [(10, 10, "ready"), (20, 20, "rescale"),
                                                                      (40, 10, "fused"), (50, 10, "rescale"),
                                                                      (60, 35, "fused"), (95, 5, "rescale")]
+    assert reflow_utils.split_ready_range(10, 35, None, committed) == [(10, 10, "ready"), (20, 20, "rescale"),
+                                                                       (40, 5, "ready")]
     assert reflow_utils.complement_ranges(100, [(0, 10), (40, 20)]) == [(10, 30), (60, 40)]
     assert reflow_utils.complement_ranges(100, [(0, 100)]) == []
     assert reflow_utils.intersect_ranges(committed, 55, 50) == [(55, 5), (95, 10)]
@@ -3680,6 +3682,17 @@ def test_persist_ratio_clipped_search_moves_only_on_clipped_steps_while_the_back
     assert backward["current"] == 1.0  # the backward share was not moved by the clipped measurements
 
 
+def test_persist_budget_cuts_an_overrun_before_recovering():
+    # A shorter forward leaves room for only 300 of the previous 900 elements. Carrying
+    # their average into the next plan would leave another 300 queued in front of Ready.
+    reduced = reflow_utils.persist_gap_budget(900, 300, missed_deadline=True)
+    assert 0 < reduced < 300
+    recovered = reflow_utils.persist_gap_budget(reduced, 900, missed_deadline=False)
+    assert reduced < recovered < 900
+    assert reflow_utils.persist_gap_budget(recovered, 0, missed_deadline=True) == 0
+    assert reflow_utils.persist_gap_budget(0, 300, missed_deadline=False) > 0
+
+
 def test_paced_commit_cores_follow_the_pool_slack():
     """Half the cores while the slower commit still fits the pool's idle time; more cores once none is left."""
     paced = ReflowOptimizer_Stage3._reflow_paced_cores
@@ -3989,8 +4002,10 @@ class TestReflowFusedCommitGapBudget(DistributedTest):
         def plant_measurements(engine):
             # A commit that covers a third of the elements in the measured gap leaves the rest to backward.
             optimizer = engine.optimizer
-            optimizer._reflow_persist_gap = 1.0
-            optimizer._reflow_persist_rate = sum(optimizer._reflow_fusable_counts) / 3
+            captured["budget"] = sum(optimizer._reflow_fusable_counts) / 3
+            # Only clipped steps have been measured. The first ordinary step should
+            # use that estimate until it can measure its own commit.
+            optimizer._reflow_persist_budgets[True] = captured["budget"]
             optimizer._reflow_plan_fused_window()
             captured["plan"] = list(optimizer._reflow_fused_from)
 
@@ -4001,14 +4016,51 @@ class TestReflowFusedCommitGapBudget(DistributedTest):
                                    state_keys=FUSED_STATE_KEYS)
         assert any(start is not None for start in captured["plan"])
         optimizer = actual["optimizer"]
-        assert optimizer._reflow_persist_gap != 1.0 and optimizer._reflow_persist_gap > 0
-        assert optimizer._reflow_persist_rate > 0
+        assert optimizer._reflow_persist_budgets[True] == captured["budget"]
+        assert 0 <= optimizer._reflow_persist_budgets[False] <= sum(optimizer._reflow_fusable_counts)
         assert_collected_equal(expected, actual)
 
+    def test_clipped_and_unclipped_steps_keep_separate_budgets(self):
+        # Alternating the scale must not let one final pass replace the budget for the next backward.
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=6)
 
-@pytest.mark.parametrize(("persist_ratio", "persist_ratio_clipped"), [(0.0, None), (0.5, None), (1.0, 0.0),
-                                                                      (0.5, 0.0)],
-                         ids=["fused", "half", "clipped-only", "half-then-all"])
+        def alternate(engine, step):
+            engine.optimizer.clip_grad = 0.1 if step % 2 else 1.e6
+
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, "gap", gradient_clipping=0.1),
+                                     batches,
+                                     before_step=alternate,
+                                     state_keys=FUSED_STATE_KEYS)
+        observations = []
+
+        def observe(engine, step):
+            alternate(engine, step)
+            observations.append(engine.optimizer._reflow_persist_budgets.copy())
+
+        actual = train_and_collect(copy.deepcopy(model),
+                                   get_fused_commit_config(True, "gap", gradient_clipping=0.1),
+                                   batches,
+                                   before_step=observe,
+                                   state_keys=FUSED_STATE_KEYS)
+        # The first normal commit is measured in step two, the first clipped commit in step three.
+        assert observations[2][False] is not None and observations[2][True] is None
+        assert observations[3][False] == observations[2][False] and observations[3][True] is not None
+        assert observations[4][True] == observations[3][True]
+        assert_collected_close(expected, actual, {
+            "losses": (1e-4, 1e-5),
+            "fp32_params": (1e-4, 1e-5),
+            "exp_avg": (1e-4, 1e-5),
+            "exp_avg_sq": (1e-3, 1e-9)
+        })
+
+
+@pytest.mark.parametrize(("persist_ratio", "persist_ratio_clipped"), [(0.0, None), (0.5, None), (1.0, 0.0), (0.5, 0.0),
+                                                                      (0., 0.5), (0., 1.)],
+                         ids=["fused", "half", "clipped-only", "half-then-all", "more_persist", "all_persist"])
 @needs_gpu_accelerator
 class TestReflowFusedCommitClipping(DistributedTest):
     world_size = 1

@@ -499,26 +499,30 @@ def intersect_ranges(spans, offset, size):
 
 
 def split_ready_range(offset, size, fused_from, committed):
-    """Cut a Ready range into ``(offset, size, kind)`` pieces by the kernel each needs.
-
-    Elements below ``fused_from`` stay a params-only ``"ready"`` pass that Persist completes later. From
-    ``fused_from`` on, the sorted, disjoint ``committed`` spans were committed at an earlier scale and
-    ``"rescale"``; the rest commit now (``"fused"``).
-    """
+    """Reconcile every preview commit at its final scale, even below a later Persist boundary."""
     end = offset + size
-    if fused_from is None or fused_from >= end:
-        return [(offset, size, "ready")]
+    if fused_from is None:
+        fused_from = end
+    if not committed:
+        if fused_from >= end:
+            return [(offset, size, "ready")]
+        if fused_from <= offset:
+            return [(offset, size, "fused")]
+
     pieces = []
-    if offset < fused_from:
-        pieces.append((offset, fused_from - offset, "ready"))
-        offset = fused_from
-    for start, count in intersect_ranges(committed, offset, end - offset):
-        if start > offset:
+    # Only gaps between committed spans are free to follow the new plan.
+    spans = intersect_ranges(committed, offset, size)
+    spans.append((end, 0))
+    for start, count in spans:
+        boundary = min(start, fused_from)
+        if offset < boundary:
+            pieces.append((offset, boundary - offset, "ready"))
+            offset = boundary
+        if offset < start:
             pieces.append((offset, start - offset, "fused"))
-        pieces.append((start, count, "rescale"))
+        if count:
+            pieces.append((start, count, "rescale"))
         offset = start + count
-    if offset < end:
-        pieces.append((offset, end - offset, "fused"))
     return pieces
 
 
@@ -543,9 +547,15 @@ def clip_range_to_valid_partition(valid_partition_element_count, dest_offset, nu
     return (int(dest_offset), int(clipped_num_elements))
 
 
-def running_mean(previous, value):
-    """The smoothed measurement the Persist budget tracks: the first observation, then the mean with the last."""
-    return value if previous is None else 0.5 * (previous + value)
+def persist_gap_budget(previous, capacity, missed_deadline):
+    """Limit Persist to the measured capacity in elements, recovering gradually after a short window."""
+    if missed_deadline:
+        # Leave room for timing jitter. An older, larger commit may still be in flight
+        # because each plan first takes effect in the following backward.
+        capacity *= 0.95
+    if previous is None or capacity <= previous:
+        return capacity
+    return 0.5 * (previous + capacity)
 
 
 def clip_ranges_to_valid_partition(ranges, valid_partition_element_count):

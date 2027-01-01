@@ -107,9 +107,15 @@ overflow, a mid-window `zero_grad()`, a reentrant gradient or a gradient edit ro
 spans back before the gradient is replaced. Both differ from a fresh update by floating-point
 rounding; the second moment of a first step (no earlier moment to dominate) carries the largest
 relative error, about 3e-8 times the square of the scale ratio; with low-precision optimizer state the
-inversion inherits that state's rounding instead. `"gap"` measures the Persist
-throughput and the time between a commit's start and the next step's first optimizer work, and
-persists only as many elements as fit in that gap; the first two steps persist everything.
+inversion inherits that state's rounding instead.
+
+`"gap"` leaves all updates to Persist until it has a measurement. It estimates how many elements fit
+between the commit's start and the first optimizer task submission, using the latest full-team
+throughput. If backward submits no work, the window ends at entry to `step()`, before waiting
+for Persist. The budget falls immediately when capacity drops. A missed deadline leaves 5% of
+the measured capacity unused. When capacity grows, the budget moves halfway toward it at each
+observation. A plan affects the next backward, so a commit already scheduled can still run late.
+Adaptive core allocation also limits its slack to the time before that first submission.
 `"search"` measures instead of estimating: it runs the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
 keeps the fastest iteration time for 100 steps and then re-measures that share's neighbours, so a
 machine where Persist slows the launch-bound main thread settles on a smaller share by itself. When
@@ -118,6 +124,22 @@ clipped steps only, while the backward share is being kept, so the two never mov
 `persist_ratio_clipped` gives the final pass of a clipped or rescaled step its own share: that pass
 reruns every range inside `step()` with no backward left to overlap, so the uncommitted elements above
 its boundary commit there instead of waiting for Persist.
+
+When both shares use `"gap"`, each keeps a separate budget. A pass with no measurements
+uses the other pass's estimate until it has its own. A commit is charged to the step
+that submitted it. The first optimizer submission closes either window, even if clipping
+later discards the preview. When backward submits no work, as can happen with adaptive
+preview, entry to `step()` closes the window. The clipped plan can use the observation
+immediately because its final pass has not started yet. A running commit must finish
+before Ready can read its state, so a sudden change in timing can still delay Ready.
+
+### Future work on consecutive clipping
+
+Evaluate whether Persist can use a longer window during a streak of clipped steps, when
+backward previews often end up discarded. Compare the current first-submission deadline
+with entry to `step()` and measure both iteration time and the delay to the first useful
+Ready when clipping stops. Check the master weights and moments against ZeRO-Offload
+across both transitions. The current budget keeps the same deadline regardless of streak length.
 
 ---
 
@@ -250,8 +272,8 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |
 | `state_update_cores` | `"adaptive"` | Worker CPU IDs used by the state commit during forward. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left; with several optimizer workers the commit uses every worker CPU. An integer caps the commit to that many CPUs; `null` uses all worker CPUs. A commit on every core saturates the memory channels and slows the main thread's forward by up to 14%; on fewer cores it takes that bandwidth only as fast as it must. |
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |
-| `persist_ratio` | `"gap"` | Share of the resident optimizer elements (the CPU sub-groups'; with `offload_optimizer.ratio < 1` the sub-groups on the device are not counted) Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` persists only what the commit can finish before the next step's first optimizer work; `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (DeepSpeed's default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Adam only; Lion keeps every element on Persist, with a warning when a share was set. |
-| `persist_ratio_clipped` | `null` | The share Persist keeps on a step whose final gradient scale differs from the preview (clipping or a loss-scale change). That step reruns every range inside `step()`, so a smaller share commits more state in that pass. `null` uses `persist_ratio`. |
+| `persist_ratio` | `"gap"` | Share of the resident optimizer elements (the CPU sub-groups'; with `offload_optimizer.ratio < 1` the sub-groups on the device are not counted) Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` targets the next optimizer submission, cutting the budget on a miss and increasing it gradually. `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (DeepSpeed's default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Adam only; Lion keeps every element on Persist, with a warning when a share was set. |
+| `persist_ratio_clipped` | `null` | The share Persist keeps on a step whose final gradient scale differs from the preview (clipping or a loss-scale change). That step reruns every range inside `step()`, so a smaller share commits more state in that pass. `"gap"` tracks a separate budget with the same first-submission deadline, including on consecutive clips. `null` uses the mode or value of `persist_ratio`. |
 | `ready_preview` | `"always"` | When Ready runs for a step whose final gradient scale can differ from the preview scale (gradient clipping or a loss-scale change). `"always"` runs it during backward at the preview scale and recomputes every range inside `step()` when the scale changes. `"adaptive"` stops the backward Ready once four consecutive steps ended that way and computes each range once inside `step()` at the final scale; the first step that keeps the preview scale brings it back. |
 
 For example, this reserves one physical main core, uses its SMT siblings for the main thread,
