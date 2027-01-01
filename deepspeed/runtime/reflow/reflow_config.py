@@ -49,13 +49,8 @@ class ReflowConfig(DeepSpeedConfigModel):
     h2d_chunk_size_mib: int = Field(16, ge=1)
     """Maximum MiB per host-to-device transfer of Ready parameters."""
 
-    state_update_cores: Optional[Union[Annotated[int, Field(ge=1)], Literal["adaptive"]]] = "adaptive"
-    """Worker CPUs used by the background state commit during forward. ``"adaptive"``, the default, paces the
-    commit: it runs on half the cores whenever the optimizer pool was idle long enough in the last step for
-    the slower commit to still fit, and gets cores back when the pool has no idle time left; with several
-    optimizer workers the commit uses every worker CPU. An integer limits the commit to that many worker
-    CPUs and ``None`` gives it all of them. A commit on fewer cores takes less memory bandwidth away from
-    the main thread."""
+    state_update_cores: Optional[int] = Field(None, ge=1)
+    """Limit the state commit's forward CPU mask; ``None`` uses all worker CPUs."""
 
     state_update_backward_cores: Optional[int] = Field(None, ge=1)
     """Limit the state commit's backward CPU mask; ``None`` uses all worker CPUs."""

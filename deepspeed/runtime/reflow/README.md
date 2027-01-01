@@ -110,12 +110,11 @@ relative error, about 3e-8 times the square of the scale ratio; with low-precisi
 inversion inherits that state's rounding instead.
 
 `"gap"` leaves all updates to Persist until it has a measurement. It estimates how many elements fit
-between the commit's start and the first optimizer task submission, using the latest full-team
+between the commit's start and the first optimizer task submission, using the latest measured
 throughput. If backward submits no work, the window ends at entry to `step()`, before waiting
 for Persist. The budget falls immediately when capacity drops. A missed deadline leaves 5% of
 the measured capacity unused. When capacity grows, the budget moves halfway toward it at each
 observation. A plan affects the next backward, so a commit already scheduled can still run late.
-Adaptive core allocation also limits its slack to the time before that first submission.
 `"search"` measures instead of estimating: it runs the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
 keeps the fastest iteration time for 100 steps and then re-measures that share's neighbours, so a
 machine where Persist slows the launch-bound main thread settles on a smaller share by itself. When
@@ -193,7 +192,6 @@ to the original optimizer cannot follow the remapping and is rejected.
         "main_thread_cores": 2,             // cores reserved for the forward/backward (main) thread
         "bucketwise_cores_per_worker": null, // one optimizer worker for this rank's remaining CPUs
         "state_update_cores": 2             // optional forward limit for the background state commit
-                                            //   (default: "adaptive", paced to the optimizer pool's idle time)
         // "num_threads": <int>             // CPU-Adam threads (default: all available cores)
     }
     // optional: also offload PARAMETERS to CPU (orthogonal to Reflow; frees the per-rank param
@@ -255,7 +253,7 @@ several teams (`bucketwise_cores_per_worker`) puts a Python task per team on the
 task contends for the GIL with the launch-bound autograd thread: on a 2-GPU host with 20 cores,
 three or six teams were 10-12% slower than one team on OPT-350m, and cutting each flush into one task
 per team made them slower still (5-18%). Keep the default unless a measurement on your hardware says
-otherwise; `state_update_cores: "adaptive"` also needs the single team.
+otherwise.
 
 By default, counts refer to logical CPUs in the rank's affinity mask. The initializing thread is pinned
 to `main_thread_cores` CPU IDs and workers use the remaining IDs; SMT siblings may still be shared.
@@ -268,9 +266,9 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `pin_main_thread` | `true` | Pins the initializing thread to the reserved main CPUs; `engine.destroy()` restores its original affinity. |
 | `bind_to_gpu_numa_node` | `false` | The CPUs of a rank the launcher left unpinned. `false` takes an equal share of the whole host, node by node, in the order of the ranks' GPU nodes; `true` takes the NUMA node of its own GPU (from the PCIe topology), shared with the other GPUs on it. A launcher affinity (`--bind_cores_to_rank`, numactl, taskset) is kept either way. |
 | `worker_core_type` | `"logical"` | `"physical"` uses one logical CPU per remaining physical core. |
-| `bucketwise_cores_per_worker` | `null` | One optimizer worker runs Persist and Ready in order with OpenMP on the rank's worker CPUs. This default was the fastest in every measurement (see below). A positive limit splits each NUMA-local CPU set into teams of at most that size, which `state_update_cores: "adaptive"` cannot pace. |
+| `bucketwise_cores_per_worker` | `null` | One optimizer worker runs Persist and Ready in order with OpenMP on the rank's worker CPUs. This default was the fastest in every measurement (see below). A positive limit splits each NUMA-local CPU set into teams of at most that size. |
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |
-| `state_update_cores` | `"adaptive"` | Worker CPU IDs used by the state commit during forward. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left; with several optimizer workers the commit uses every worker CPU. An integer caps the commit to that many CPUs; `null` uses all worker CPUs. A commit on every core saturates the memory channels and slows the main thread's forward by up to 14%; on fewer cores it takes that bandwidth only as fast as it must. |
+| `state_update_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during forward. `null` uses all worker CPUs. |
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |
 | `persist_ratio` | `"gap"` | Share of the resident optimizer elements (the CPU sub-groups'; with `offload_optimizer.ratio < 1` the sub-groups on the device are not counted) Persist commits after `step()`. The rest commit during backward inside the Ready pass (28 instead of 16 + 26 bytes per element). `"gap"` targets the next optimizer submission, cutting the budget on a miss and increasing it gradually. `"search"` measures the iteration time of 1.0, 0.5, 0.25 and 0.0 and keeps the fastest. When `gradient_clipping` is on (DeepSpeed's default is `1.0`) or the loss scale is dynamic, an unset `persist_ratio` keeps `1.0`, so the default configuration matches ZeRO-Offload bit for bit; a share that is set applies there too. Adam only; Lion keeps every element on Persist, with a warning when a share was set. |
 | `persist_ratio_clipped` | `null` | The share Persist keeps on a step whose final gradient scale differs from the preview (clipping or a loss-scale change). That step reruns every range inside `step()`, so a smaller share commits more state in that pass. `"gap"` tracks a separate budget with the same first-submission deadline, including on consecutive clips. `null` uses the mode or value of `persist_ratio`. |

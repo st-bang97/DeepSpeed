@@ -54,8 +54,6 @@ def minimal_reflow_config(reflow=None, **zero_overrides):
 def test_reflow_block_configures_the_optimizer():
     config = DeepSpeedConfig(minimal_reflow_config({"state_update_cores": 4}))
     assert config.zero_config.reflow.state_update_cores == 4
-    adaptive = DeepSpeedConfig(minimal_reflow_config({"state_update_cores": "adaptive"}))
-    assert adaptive.zero_config.reflow.state_update_cores == "adaptive"
     with pytest.raises(ValueError, match="state_update_cores"):
         DeepSpeedConfig(minimal_reflow_config({"state_update_cores": 0}))
     assert config.zero_config.reflow.bucketwise_cores_per_worker is None
@@ -63,7 +61,7 @@ def test_reflow_block_configures_the_optimizer():
     assert config.zero_config.reflow.h2d_chunk_size_mib == 16
     assert config.zero_config.reflow.bucketwise_worker_affinity == "thread"
     assert config.zero_config.reflow.pin_main_thread is True
-    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.state_update_cores == "adaptive"
+    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.state_update_cores is None
     assert DeepSpeedConfig(minimal_reflow_config({"state_update_cores":
                                                   None})).zero_config.reflow.state_update_cores is None
 
@@ -1713,8 +1711,6 @@ class TestReflowRankCoreBinding(DistributedTest):
             model = SimpleModel(hidden_dim=16, nlayers=2)
             config = get_variant_config(reflow=True, variant="adam")
             config["zero_optimization"]["reduce_bucket_size"] = 1_000_000
-            # The commit masks below are compared with every worker CPU; the default pacing would halve them.
-            config["zero_optimization"]["reflow"] = {"state_update_cores": None}
             if rank_affinity == "partial":
                 with pytest.raises(ValueError, match="partially overlapping rank CPU affinities"):
                     deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
@@ -3698,21 +3694,6 @@ def test_persist_budget_cuts_an_overrun_before_recovering():
     assert reflow_utils.persist_gap_budget(0, 300, missed_deadline=False) > 0
 
 
-def test_paced_commit_cores_follow_the_pool_slack():
-    """Half the cores while the slower commit still fits the pool's idle time; more cores once none is left."""
-    paced = ReflowOptimizer_Stage3._reflow_paced_cores
-    # 108 ms on 8 cores with 174 ms of slack: the 1.62x longer commit fits with margin.
-    assert paced(8, 0.108, 0.174, 8) == 4
-    assert paced(4, 0.150, 0.125, 8) == 2
-    # 240 ms on 2 cores with 50 ms of slack: no room for another halving, no reason to grow.
-    assert paced(2, 0.240, 0.050, 8) == 2
-    # No slack (a DRAM-bound step), or a commit still running at the next step: back toward every core.
-    assert paced(2, 0.240, 0.005, 8) == 4
-    assert paced(4, None, None, 8) == 8
-    assert paced(8, 0.331, 0.0, 8) == 8
-    assert paced(1, 0.400, 0.900, 8) == 1
-
-
 def get_fused_commit_config(reflow,
                             persist_ratio,
                             precision="bf16",
@@ -3770,8 +3751,6 @@ class TestReflowDefaultPersistRatio(DistributedTest):
         try:
             assert optimizer._reflow_persist_ratios == expected
             assert optimizer._reflow_fused_enabled == any(ratio != 1.0 for ratio in expected)
-            # state_update_cores defaults to "adaptive", which pacing honours with the default single worker.
-            assert optimizer._reflow_pacing is not None
         finally:
             engine.destroy()
 
@@ -3968,25 +3947,6 @@ class TestReflowFusedCommitClippedSearch(DistributedTest):
             "exp_avg": (1e-4, 1e-5),
             "exp_avg_sq": (1e-3, 1e-9)
         })
-
-
-@needs_gpu_accelerator
-class TestReflowAdaptiveCommitCores(DistributedTest):
-    world_size = 1
-
-    def test_adaptive_cores_only_move_threads(self):
-        skip_if_reflow_training_unsupported()
-        torch.manual_seed(1234)
-        model = SimpleModel(hidden_dim=32, nlayers=3)
-        batches = make_batches(32, count=4)
-        expected = train_and_collect(copy.deepcopy(model), get_variant_config(False, "adam"), batches)
-        config = get_variant_config(True, "adam")
-        config["zero_optimization"]["reflow"] = {"state_update_cores": "adaptive"}
-        actual = train_and_collect(copy.deepcopy(model), config, batches)
-        optimizer = actual["optimizer"]
-        state = optimizer._reflow_pacing
-        assert state is not None and 1 <= len(optimizer._state_update_cpu_affinity_mask) <= len(state["workers"])
-        assert_collected_equal(expected, actual, keys=("losses", "fp32_params"))
 
 
 @needs_gpu_accelerator

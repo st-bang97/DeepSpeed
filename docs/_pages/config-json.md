@@ -740,7 +740,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
     "bucketwise_worker_affinity": "thread",
     "bucketwise_cores_per_worker": null,
     "h2d_chunk_size_mib": 16,
-    "state_update_cores": "adaptive",
+    "state_update_cores": null,
     "state_update_backward_cores": null,
     "persist_ratio": "gap",
     "persist_ratio_clipped": null,
@@ -799,7 +799,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| By default one optimizer worker runs Persist and Ready in order using OpenMP on the CPUs assigned to the rank after the main-thread reservation. This default was the fastest configuration in every measurement. A positive integer splits each NUMA-local group into teams of at most that many CPU IDs, which adds a Python task per team and per flush; `state_update_cores: "adaptive"` needs the single team. | `null` |
+| By default one optimizer worker runs Persist and Ready in order using OpenMP on the CPUs assigned to the rank after the main-thread reservation. This default was the fastest configuration in every measurement. A positive integer splits each NUMA-local group into teams of at most that many CPU IDs, which adds a Python task per team and per flush. | `null` |
 
 ***h2d_chunk_size_mib*** (positive integer)
 
@@ -807,11 +807,11 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 | ----------- | ------- |
 | Maximum size in MiB (1,048,576 bytes) of a Ready parameter copy from CPU to the accelerator. Each completed chunk can transfer while the CPU computes the next one. Checkpointed ranges wait until they are safe to publish. | `16` |
 
-***state_update_cores***: [integer, "adaptive" or null]
+***state_update_cores***: [integer or null]
 
 | Description | Default |
 | ----------- | ------- |
-| Worker CPU IDs available to the background optimizer-state commit during forward. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left; with several optimizer workers the commit uses every worker CPU. An integer caps the commit to that many CPUs; `null` makes all worker CPUs available. | `"adaptive"` |
+| Worker CPU IDs available to the background optimizer-state commit during forward. An integer caps the number of worker CPUs. `null` uses all worker CPUs. | `null` |
 
 ***state_update_backward_cores***: [integer or null]
 
