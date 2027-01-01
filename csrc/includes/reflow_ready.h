@@ -68,24 +68,24 @@ public:
         spans_.emplace_back(start, size);
     }
 
-    // Sorted and merged.
-    std::vector<Span> spans() const
+    // Rescale shards and Persist read the same log. Keep its compact form so
+    // later reads only sort the merged spans and any newly committed blocks.
+    std::vector<Span> spans()
     {
-        std::vector<Span> spans;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            spans = spans_;
-        }
-        std::sort(spans.begin(), spans.end());
-        std::vector<Span> merged;
-        for (const auto& span : spans) {
-            if (!merged.empty() && merged.back().first + merged.back().second == span.first) {
-                merged.back().second += span.second;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (spans_.size() < 2) return spans_;
+        std::sort(spans_.begin(), spans_.end());
+        size_t kept = 1;
+        for (size_t i = 1; i < spans_.size(); ++i) {
+            auto& previous = spans_[kept - 1];
+            if (previous.first + previous.second == spans_[i].first) {
+                previous.second += spans_[i].second;
             } else {
-                merged.push_back(span);
+                spans_[kept++] = spans_[i];
             }
         }
-        return merged;
+        spans_.resize(kept);
+        return spans_;
     }
 
     // Forget the elements of [start, start + size): their commit was undone.

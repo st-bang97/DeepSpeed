@@ -3565,7 +3565,12 @@ class TestReflowFusedCommitKernels:
         log = native_adam.CommitLog()
         for start, size in ((10, 5), (0, 10), (20, 3), (30, 0)):
             log.record(start, size)
-        assert log.spans() == [(0, 15), (20, 3)]
+        preview = log.spans()
+        assert preview == [(0, 15), (20, 3)]
+        # A later shard can fill a gap after rescaling has read the preview.
+        log.record(15, 5)
+        assert log.spans() == [(0, 23)]
+        assert preview == [(0, 15), (20, 3)]
         log.erase(12, 10)
         assert log.spans() == [(0, 12), (22, 1)]
         log.clear()
