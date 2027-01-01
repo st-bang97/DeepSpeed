@@ -411,9 +411,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
         self._published_ready_groups = set()
         self._pending_checkpoint_groups = set()
-        # One persistent native writer team runs every batched Ready; built on the pool thread.
-        self._ready_engine_handle = None
-        self._ready_engine_closed = False
         # Gradient copy events by range offset, in recording order, so a merged range keeps its latest copy.
         self._bucketwise_enqueue_seq = 0
         self._bucketwise_pending_range_events_by_group = {}
@@ -481,10 +478,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     executor.shutdown(wait=True)
                 except Exception:
                     pass
-        try:
-            self._shutdown_ready_engine()
-        except Exception:
-            pass
         original_forward = getattr(self, "_reflow_original_pre_sub_module_forward", None)
         if original_forward is not None:
             self.parameter_offload.pre_sub_module_forward_function = original_forward
@@ -619,7 +612,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         return getattr(optimizer, "ds_opt_lion", None) or getattr(optimizer, "ds_opt_adam", None)
 
     def _new_copy_event(self, stream):
-        """Record an event after the copy just issued on ``stream``. Ready writers query native events
+        """Record an event after the copy just issued on ``stream``. The OpenMP team waits on native events
         without the GIL; other accelerators keep their own event type."""
         factory = self._copy_event_factory
         if factory is None:
@@ -633,33 +626,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         event = factory(stream)
         event.record(stream)
         return event
-
-    def _ready_engine(self):
-        """The persistent writer team of the batched Ready path. Created on the optimizer pool thread,
-        whose CPU mask the writers inherit; never recreated once the optimizer has shut it down."""
-        engine = self._ready_engine_handle
-        if engine is None:
-            if self._ready_engine_closed:
-                raise RuntimeError("The Reflow Ready engine was shut down; the optimizer has been destroyed")
-            if not threading.current_thread().name.startswith("reflow_optimizer"):
-                raise RuntimeError("The Reflow Ready engine must be created on the optimizer pool thread")
-            try:
-                threads = len(os.sched_getaffinity(0))
-            except (AttributeError, OSError):
-                threads = os.cpu_count() or 1
-            limit = self._reflow_config.num_threads
-            if limit is not None:
-                threads = min(threads, int(limit))
-            engine = self._ready_native().ReadyEngine(max(1, threads))
-            self._ready_engine_handle = engine
-        return engine
-
-    def _shutdown_ready_engine(self):
-        engine = self._ready_engine_handle
-        self._ready_engine_handle = None
-        self._ready_engine_closed = True
-        if engine is not None:
-            engine.shutdown()
 
     def _drain_update_futures_collecting_h2d_events(self, futures, publish_staged=False):
         # A drain for a reentrant gradient or a local edit can leave overlapping old
@@ -1948,17 +1914,17 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         chunk_elems = (self._reflow_config.h2d_chunk_size_mib << 20) // dst.element_size()
         return any(size >= chunk_elems for _, size in item["ranges"])
 
-    def _bucketwise_chunk_update_worker(self, work_item, defer=False, build_only=False):
+    def _bucketwise_chunk_update_worker(self, work_item, defer=False):
         """Generate low-precision weights for these ranges. Persist owns the master and moment updates.
 
-        With ``build_only`` the deferred work is only described: the writers wait for each range's own
-        gradient copy, and the batch that runs it is ordered behind the Persist that owns its slot."""
+        With ``defer`` the enqueue thread builds a job whose OpenMP team waits for each gradient copy.
+        The batch that runs it is ordered behind the Persist that owns its slot."""
         cancel_version = work_item["cancel_version"]
         direct_cpu_output = False
         try:
             sub_group_id = work_item["sub_group_id"]
             ranges = work_item["ranges"]
-            range_events = work_item.get("range_events") if build_only else None
+            range_events = work_item.get("range_events") if defer else None
             grad_buffer_index = work_item["grad_buffer_index"]
             combined_scale = work_item["combined_scale"]
             last_copy_event = work_item["last_copy_event"]
@@ -1970,7 +1936,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if cancel_version != self._bucketwise_cancel_version:
                 return None
 
-            if not build_only:
+            if not defer:
                 # Wait for the GPU->CPU grad copy (only the last event, the stream is sequential).
                 if last_copy_event is not None:
                     last_copy_event.synchronize()

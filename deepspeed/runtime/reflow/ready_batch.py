@@ -2,6 +2,7 @@
 # DeepSpeed Team
 
 import threading
+from collections import deque
 
 from deepspeed.accelerator import get_accelerator
 
@@ -9,11 +10,8 @@ from deepspeed.accelerator import get_accelerator
 class ReadyBatch:
     """Consecutive independent Ready jobs owned by one optimizer executor future.
 
-    Each job is built into a native ReadyWork as soon as it is submitted, on the enqueue thread, and
-    runs on the optimizer's persistent native writer team. The pool thread only opens the batch,
-    which orders it behind the Persist that owns the output slot, and waits for the works to finish.
-    No Python runs on a writer, the team never forks between jobs, and each range starts as soon as
-    its own gradient copy has landed.
+    The enqueue thread builds the jobs ahead of time. Once the preceding Persist releases the
+    output slot, the optimizer worker runs consecutive jobs in a single OpenMP parallel region.
     """
 
     def __init__(self, optimizer, item):
@@ -22,9 +20,8 @@ class ReadyBatch:
         self.bounds = {}
         self.window = (item["grad_buffer_index"], item["cancel_version"], item["target_step"])
         self.closed = False
-        self.open = False
-        self.staged = []  # Built before the pool thread opened the batch.
-        self.submitted = []  # Running on the engine, not yet waited for.
+        self.pending = deque()
+        self.active = None
         self.future = None
         self.append(item)
 
@@ -44,71 +41,46 @@ class ReadyBatch:
                     if offset < end and offset + size > start:
                         return False
             taken.extend((offset, offset + size) for offset, size in ranges)
-            work = self.optimizer._bucketwise_chunk_update_worker(item, defer=True, build_only=True)
-            if work is None:
-                # Cancelled or failed while building; the error is recorded by the builder.
-                return True
-            if self.open:
-                self.optimizer._ready_engine().submit(work)
-                self.submitted.append(work)
-            else:
-                self.staged.append(work)
+            work = self.optimizer._bucketwise_chunk_update_worker(item, defer=True)
+            if work is not None:
+                self.pending.append(work)
             return True
 
     def discard(self):
         with self.lock:
             self.closed = True
-            for work in (*self.staged, *self.submitted):
-                work.cancel()
-            self.staged.clear()
+            self.pending.clear()
+            if self.active is not None:
+                # Cancelling the head stops params-only jobs throughout the active chain.
+                self.active.cancel()
+
+    def _take_next(self):
+        with self.lock:
+            if self.pending:
+                return self.pending.popleft()
+            # A later submission needs its own future once the team starts to join.
+            self.closed = True
+            return None
 
     def run(self):
         stream = self.optimizer._bucketwise_h2d_stream
-        engine = self.optimizer._ready_engine()
-        started = False
         try:
-            while True:
-                with self.lock:
-                    for work in self.staged:
-                        engine.submit(work)
-                        self.submitted.append(work)
-                    self.staged.clear()
-                    self.open = True
-                    if not self.submitted:
-                        # Close before releasing the lock so no submission can join an empty batch.
-                        self.closed = True
-                        break
-                    works = list(self.submitted)
-                started = True
-                for work in works:
-                    engine.wait(work)
-                with self.lock:
-                    del self.submitted[:len(works)]  # appends only ever extend the tail
-            if started:
-                # All writers have returned from copy submission, including any prefix
-                # of a cancelled job. One stream event protects all their pinned slots.
-                event = get_accelerator().Event()
-                event.record(stream)
-                return event
-        except BaseException:
-            # Writers may still own other works of this batch: cancel them and let them
-            # return before the pinned slots can be reused by the caller's recovery.
             with self.lock:
-                leftover = list(self.submitted)
-                for work in leftover:
-                    work.cancel()
-            for work in leftover:
-                try:
-                    engine.wait(work)
-                except Exception:
-                    pass
+                if not self.pending:
+                    self.closed = True
+                    return None
+                self.active = self.pending.popleft()
+            self.active.run(self._take_next)
+            # All writers have returned from copy submission, including any prefix
+            # of a cancelled job. One stream event protects all their pinned slots.
+            event = get_accelerator().Event()
+            event.record(stream)
+            return event
+        except BaseException:
             stream.synchronize()
             raise
         finally:
             with self.lock:
                 self.closed = True
-                self.open = False
-                for work in self.staged:
-                    work.cancel()
-                self.staged.clear()
-                self.submitted.clear()
+                self.active = None
+                self.pending.clear()

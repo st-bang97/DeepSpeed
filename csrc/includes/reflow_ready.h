@@ -9,7 +9,6 @@
 #include <torch/extension.h>
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -28,14 +27,32 @@
 #endif
 #include "reflow_cpu_affinity.h"
 
-// One iteration of a busy wait: a pause on x86, a yield elsewhere.
-inline void reflow_cpu_relax()
+// Affinity-aware available-core count (falls back to the OpenMP processor count).
+inline unsigned int reflow_get_available_cpu_count()
 {
-#if defined(__AVX512__) || defined(__AVX256__)
-    _mm_pause();
-#else
-    std::this_thread::yield();
+#ifdef __linux__
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    if (sched_getaffinity(0, sizeof(cpu_set_t), &cpuset) == 0) {
+        unsigned int count = 0;
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            if (CPU_ISSET(i, &cpuset)) { count++; }
+        }
+        if (count > 0) { return count; }
+    }
 #endif
+#ifdef _OPENMP
+    return omp_get_num_procs();
+#else
+    return std::max(1u, std::thread::hardware_concurrency());
+#endif
+}
+
+// Non-positive thread counts use all cores available to this worker.
+inline unsigned int reflow_resolve_omp_threads(int num_threads, unsigned int available)
+{
+    if (num_threads > 0) { return std::min(static_cast<unsigned int>(num_threads), available); }
+    return available;
 }
 
 // The element spans of a fused Ready whose FP32 master and moments were committed. Writers record
@@ -101,8 +118,7 @@ private:
     std::vector<Span> spans_;
 };
 
-// A device event recorded after a gradient copy. The Ready writers query and wait on it
-// without the GIL, so a range starts as soon as its own copy has landed.
+// A gradient copy can finish while the preceding Ready ranges are still running.
 class ReflowReadyEvent {
 public:
     explicit ReflowReadyEvent(c10::Stream stream) : event_(stream.device_type()) {}
@@ -117,7 +133,7 @@ private:
 
 // Consecutive independent Ready ranges of one output buffer, split into DMA-sized chunks.
 // Writers walk the chunks without barriers; the last writer of a chunk submits its copy.
-class ReflowReadyWork : public std::enable_shared_from_this<ReflowReadyWork> {
+class ReflowReadyWork {
 public:
     using Work = std::shared_ptr<ReflowReadyWork>;
     using Kernel = std::function<void(size_t, size_t)>;
@@ -167,29 +183,23 @@ public:
 
     void cancel() { cancelled_.store(true, std::memory_order_release); }
     bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
-    // Whether writers stop walking this work: always after a failure, otherwise on cancellation
-    // unless the work commits state.
-    bool halted() const
-    {
-        return failed_.load(std::memory_order_acquire) || (!commits_state_ && cancelled());
-    }
-    bool commits_state() const { return commits_state_; }
-    bool done() const { return done_.load(std::memory_order_acquire); }
-    const c10::Stream& stream() const { return stream_; }
 
-    // Standalone execution on the caller's OpenMP team, chaining successors through take_next.
+    // A batch can be built on a thread pinned to the main CPUs. Size the team here, on the
+    // optimizer worker, after Persist has restored the worker's affinity.
     void run(const std::function<Work()>& take_next)
     {
         seal();
-        std::mutex failure_mutex;
-        std::exception_ptr admission_failure;
-        auto fail_admission = [&] {
-            std::lock_guard<std::mutex> lock(failure_mutex);
-            if (!admission_failure) admission_failure = std::current_exception();
-            cancel();
-        };
+        const unsigned int threads =
+            reflow_resolve_omp_threads(threads_, reflow_get_available_cpu_count());
         const ReflowCPUAffinity affinity;
-#pragma omp parallel num_threads(threads_)
+        std::exception_ptr failure;
+        std::mutex failure_mutex;
+        auto fail = [&] {
+            std::lock_guard<std::mutex> lock(failure_mutex);
+            if (!failure) failure = std::current_exception();
+            failed_.store(true, std::memory_order_release);
+        };
+#pragma omp parallel num_threads(threads)
         {
             affinity.apply();
 #ifdef _OPENMP
@@ -197,115 +207,60 @@ public:
 #else
             const size_t writer = 0, team = 1;
 #endif
-#pragma omp single
-            begin(team);
-            // Cancelling the head of a standalone chain stops its params-only works, as before;
-            // a work that commits state always completes once admitted.
-            auto stopped = [&](const ReflowReadyWork* w) {
-                return w->halted() || failed_.load(std::memory_order_acquire) ||
-                       (cancelled() && !w->commits_state());
-            };
             c10::OptionalStreamGuard copy_stream;
-            ReflowReadyWork* work = this;
-            while (work && !stopped(work)) {
-                auto prepare_next = [&] {
-                    if (stopped(work)) return;
+            // Every writer follows the same chain, even after cancellation. A faster writer
+            // may already have admitted a fused successor whose state must be fully committed.
+            for (ReflowReadyWork* work = this; work; work = work->next_.get()) {
+                auto stopped = [&] {
+                    return failed_.load(std::memory_order_acquire) ||
+                           (!work->commits_state_ && (cancelled() || work->cancelled()));
+                };
+                try {
+                    for (auto& chunk : work->chunks_) {
+                        if (stopped()) break;
+                        auto& range = work->ranges_[chunk.range];
+                        if (range.event && chunk.start == 0) {
+                            // Only the first writer to reach a range calls into the device runtime.
+                            std::call_once(range.copied, [&] { range.event->synchronize(); });
+                            if (stopped()) break;
+                        }
+                        if (chunk.write_partition(range.kernel, writer, team) && !stopped())
+                            work->submit_copy(chunk, copy_stream);
+                    }
+                } catch (...) {
+                    fail();
+                }
+                // Only one thread takes the next prebuilt job. Keep it inside the same parallel
+                // region without requiring the other writers to finish their last chunk first.
+                std::call_once(work->admit_, [&] {
+                    if (stopped()) return;
                     try {
                         auto next = take_next();
                         if (next) {
                             TORCH_CHECK(next->stream_ == stream_,
                                         "Ready jobs must use the same copy stream");
                             next->seal();
-                            next->begin(team);
                             work->next_ = std::move(next);
                         }
                     } catch (...) {
-                        // A failed admission must not consume another successor.
-                        fail_admission();
+                        // Propagate once after the OpenMP join. Throwing out of call_once
+                        // would let another writer consume the next job.
+                        fail();
                     }
-                };
-                try {
-                    for (auto& chunk : work->chunks_) {
-                        if (stopped(work)) break;
-                        if (!work->process_chunk(chunk, writer, team, copy_stream)) continue;
-                        // Prepare one independent successor during the remaining CPU work.
-                        if (&chunk == &work->chunks_.front() && work->chunks_.size() > 1)
-                            std::call_once(work->prefetch_, prepare_next);
-                    }
-                } catch (...) {
-                    work->fail();
-                }
-                std::call_once(work->admit_, [&] {
-                    // A leading writer can reach the boundary before the first DMA.
-                    // Close or join the early lookup before inspecting its result.
-                    std::call_once(work->prefetch_, [] {});
-                    if (!work->next_) prepare_next();
                 });
-                ReflowReadyWork* next = work->next_.get();
-                work->leave();
-                work = next;
             }
         }
-        if (admission_failure) std::rethrow_exception(admission_failure);
-        // Report the first failure anywhere in the chain this team ran.
-        for (ReflowReadyWork* work = this; work; work = work->next_.get()) work->rethrow();
+        if (failure) std::rethrow_exception(failure);
     }
 
-    // Engine hooks: one writer of a team walks every chunk once, then leaves.
-    // A work is admitted once: a second admission would chain it to itself.
+private:
     void seal()
     {
         std::lock_guard<std::mutex> lock(setup_mutex_);
         TORCH_CHECK(!sealed_ && !chunks_.empty(), "Ready work must contain fresh ranges");
         sealed_ = true;
     }
-    void begin(size_t team) { writers_left_.store(team, std::memory_order_release); }
-    void walk(size_t writer, size_t team, c10::OptionalStreamGuard& copy_stream)
-    {
-        try {
-            for (auto& chunk : chunks_) {
-                if (halted()) break;
-                process_chunk(chunk, writer, team, copy_stream);
-            }
-        } catch (...) {
-            fail();
-        }
-    }
-    void leave()
-    {
-        if (writers_left_.fetch_sub(1, std::memory_order_acq_rel) == 1) complete();
-    }
-    void fail()
-    {
-        {
-            std::lock_guard<std::mutex> lock(done_mutex_);
-            if (!failure_) failure_ = std::current_exception();
-        }
-        failed_.store(true, std::memory_order_release);
-        cancel();
-    }
-    // Force completion of work no writer will walk any more (engine shutdown).
-    void abandon()
-    {
-        cancel();
-        complete();
-    }
-    void wait()
-    {
-        std::unique_lock<std::mutex> lock(done_mutex_);
-        done_cv_.wait(lock, [&] { return done_.load(std::memory_order_acquire); });
-    }
-    void rethrow()
-    {
-        std::exception_ptr failure;
-        {
-            std::lock_guard<std::mutex> lock(done_mutex_);
-            failure = failure_;
-        }
-        if (failure) std::rethrow_exception(failure);
-    }
 
-private:
     struct Range {
         Range(size_t offset,
               at::Tensor output,
@@ -324,8 +279,7 @@ private:
         std::vector<at::Tensor> inputs;  // Own the storage used by the deferred native kernel.
         Kernel kernel;
         Event event;  // The gradient copy this range reads; null when already complete.
-        std::atomic<bool> ready{false};
-        std::atomic<bool> claimed{false};
+        std::once_flag copied;
     };
     struct Chunk {
         size_t range, start, size;
@@ -349,39 +303,13 @@ private:
         }
     };
 
-    // Returns true when this writer submitted the chunk's copy.
-    bool process_chunk(Chunk& chunk,
-                       size_t writer,
-                       size_t team,
-                       c10::OptionalStreamGuard& copy_stream)
+    void submit_copy(const Chunk& chunk, c10::OptionalStreamGuard& copy_stream)
     {
-        Range& range = ranges_[chunk.range];
-        if (!range.ready.load(std::memory_order_acquire)) {
-            // Wait for this range's own gradient copy, not for the whole flush. One writer asks the
-            // device; the others spin on the flag so the driver lock is not hit by the whole team.
-            if (!range.claimed.exchange(true, std::memory_order_acq_rel)) {
-                if (range.event) range.event->synchronize();
-                range.ready.store(true, std::memory_order_release);
-            } else {
-                while (!range.ready.load(std::memory_order_acquire) && !halted()) {
-                    reflow_cpu_relax();
-                }
-                if (halted()) return false;
-            }
-        }
-        if (!chunk.write_partition(range.kernel, writer, team) || halted()) return false;
-        // A writer lives across works; follow the stream of the work it is on.
+        const Range& range = ranges_[chunk.range];
         if (!copy_stream.current_stream() || *copy_stream.current_stream() != stream_)
             copy_stream.reset_stream(stream_);
         destination_.narrow(0, range.offset + chunk.start, chunk.size)
             .copy_(range.output.narrow(0, chunk.start, chunk.size), true);
-        return true;
-    }
-    void complete()
-    {
-        std::lock_guard<std::mutex> lock(done_mutex_);
-        done_.store(true, std::memory_order_release);
-        done_cv_.notify_all();
     }
 
     std::mutex setup_mutex_;
@@ -395,133 +323,8 @@ private:
     bool commits_state_ = false;
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> failed_{false};
-    std::atomic<size_t> writers_left_{0};
-    std::atomic<bool> done_{false};
-    std::mutex done_mutex_;
-    std::condition_variable done_cv_;
-    std::exception_ptr failure_;
-    std::once_flag prefetch_, admit_;
+    std::once_flag admit_;
     Work next_;
-};
-
-// A persistent team of writer threads. Works are appended in submission order and every
-// writer walks them in that order, so the team never forks or joins between works and no
-// Python runs on a writer.
-class ReflowReadyEngine {
-public:
-    using Work = ReflowReadyWork::Work;
-
-    explicit ReflowReadyEngine(int threads)
-    {
-        TORCH_CHECK(threads > 0, "Ready engine needs at least one writer");
-#if defined(__linux__)
-        CPU_ZERO(&mask_);
-        mask_valid_ = sched_getaffinity(0, sizeof(mask_), &mask_) == 0;
-#endif
-        cursors_.assign(threads, 0);
-        for (int id = 0; id < threads; ++id)
-            threads_.emplace_back([this, id] { worker_main(static_cast<size_t>(id)); });
-    }
-    ~ReflowReadyEngine() { shutdown(); }
-
-    int threads() const { return static_cast<int>(threads_.size()); }
-
-    void submit(Work work)
-    {
-        TORCH_CHECK(work, "Ready engine cannot run an empty work");
-        work->seal();
-        work->begin(threads_.size());
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            TORCH_CHECK(!stop_, "Ready engine has shut down");
-            works_.push_back(std::move(work));
-            appended_.fetch_add(1, std::memory_order_release);
-        }
-        cv_.notify_all();
-    }
-
-    void wait(const Work& work)
-    {
-        work->wait();
-        work->rethrow();
-    }
-
-    void shutdown()
-    {
-        std::vector<Work> leftover;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_) return;
-            stop_ = true;
-            // Writers leave an unfinished work at its next chunk instead of walking it to the end.
-            for (auto& work : works_) work->cancel();
-        }
-        stop_flag_.store(true, std::memory_order_release);
-        cv_.notify_all();
-        for (auto& thread : threads_) thread.join();
-        threads_.clear();
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            leftover.assign(works_.begin(), works_.end());
-            works_.clear();
-        }
-        // Wake waiters of work the writers never finished.
-        for (auto& work : leftover) work->abandon();
-    }
-
-private:
-    void worker_main(size_t id)
-    {
-#if defined(__linux__)
-        if (mask_valid_) sched_setaffinity(0, sizeof(mask_), &mask_);
-#endif
-        c10::OptionalStreamGuard copy_stream;
-        size_t next = 0;
-        for (;;) {
-            Work work;
-            // A brief spin catches back-to-back submissions; a long idle sleeps and frees the core.
-            for (int spin = 0; spin < 4096; ++spin) {
-                if (appended_.load(std::memory_order_acquire) > next ||
-                    stop_flag_.load(std::memory_order_acquire))
-                    break;
-                reflow_cpu_relax();
-            }
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&] { return stop_ || next < base_ + works_.size(); });
-                if (stop_) break;
-                work = works_[next - base_];
-                cursors_[id] = ++next;
-                prune();
-            }
-            work->walk(id, threads_.size(), copy_stream);
-            work->leave();
-        }
-    }
-    // Drop works every writer has passed. Called with mutex_ held.
-    void prune()
-    {
-        size_t slowest = cursors_[0];
-        for (size_t cursor : cursors_) slowest = std::min(slowest, cursor);
-        while (base_ < slowest && !works_.empty()) {
-            works_.pop_front();
-            ++base_;
-        }
-    }
-
-    std::vector<std::thread> threads_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::deque<Work> works_;
-    size_t base_ = 0;
-    std::vector<size_t> cursors_;
-    std::atomic<size_t> appended_{0};
-    std::atomic<bool> stop_flag_{false};
-    bool stop_ = false;
-#if defined(__linux__)
-    cpu_set_t mask_;
-    bool mask_valid_ = false;
-#endif
 };
 
 inline void bind_reflow_ready_work(pybind11::module_& module)
@@ -547,18 +350,7 @@ inline void bind_reflow_ready_work(pybind11::module_& module)
         .def(pybind11::init<at::Tensor, c10::Stream, int64_t>())
         .def(pybind11::init<at::Tensor, c10::Stream, int64_t, bool>())
         .def("cancel", &ReflowReadyWork::cancel)
-        .def("done", &ReflowReadyWork::done)
-        .def_property_readonly("commits_state", &ReflowReadyWork::commits_state)
         .def("run", &ReflowReadyWork::run, pybind11::call_guard<pybind11::gil_scoped_release>());
-    pybind11::class_<ReflowReadyEngine, std::shared_ptr<ReflowReadyEngine>>(
-        module, "ReadyEngine", pybind11::module_local())
-        .def(pybind11::init<int>())
-        .def_property_readonly("threads", &ReflowReadyEngine::threads)
-        .def("submit", &ReflowReadyEngine::submit)
-        .def("wait", &ReflowReadyEngine::wait, pybind11::call_guard<pybind11::gil_scoped_release>())
-        .def("shutdown",
-             &ReflowReadyEngine::shutdown,
-             pybind11::call_guard<pybind11::gil_scoped_release>());
 }
 
 // Uniform SIMD loops: a serial pass for a single writer or a short range, otherwise one
@@ -599,34 +391,6 @@ inline void reflow_ready_loop(size_t size,
 
 // ---- Shared by the Adam and Lion Ready entry points
 // -------------------------------------------------
-
-// Affinity-aware available-core count (falls back to the OpenMP processor count).
-inline unsigned int reflow_get_available_cpu_count()
-{
-#ifdef __linux__
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    if (sched_getaffinity(0, sizeof(cpu_set_t), &cpuset) == 0) {
-        unsigned int count = 0;
-        for (int i = 0; i < CPU_SETSIZE; i++) {
-            if (CPU_ISSET(i, &cpuset)) { count++; }
-        }
-        if (count > 0) { return count; }
-    }
-#endif
-#ifdef _OPENMP
-    return omp_get_num_procs();
-#else
-    return std::max(1u, std::thread::hardware_concurrency());
-#endif
-}
-
-// Non-positive thread counts use all cores available to this worker.
-inline unsigned int reflow_resolve_omp_threads(int num_threads, unsigned int available)
-{
-    if (num_threads > 0) { return std::min(static_cast<unsigned int>(num_threads), available); }
-    return available;
-}
 
 // The OpenMP thread count of a kernel run on the caller's team, restored when the scope ends, also
 // when the kernel throws.
@@ -705,7 +469,7 @@ void reflow_dispatch_types(const char* name,
 template <typename Kernel>
 void reflow_run_or_defer(ReflowReadyWork* work,
                          size_t destination_offset,
-                         unsigned int threads,
+                         int threads,
                          const torch::Tensor& output,
                          std::vector<torch::Tensor> inputs,
                          Kernel kernel,
@@ -717,6 +481,7 @@ void reflow_run_or_defer(ReflowReadyWork* work,
             destination_offset, threads, output, std::move(inputs), std::move(kernel), ready_event);
         return;
     }
-    ReflowOmpThreadScope scope(threads);
+    ReflowOmpThreadScope scope(
+        reflow_resolve_omp_threads(threads, reflow_get_available_cpu_count()));
     kernel(0, param_size);
 }

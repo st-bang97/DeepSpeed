@@ -274,9 +274,6 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
         opt->update_state(lr, weight_decay);
         worker_opt = *opt;
     }
-    // Honor the worker's CPU affinity to avoid oversubscribing its pinned cores.
-    const unsigned int reflow_max_omp_threads =
-        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
     auto dispatch = [&](auto master, auto half, auto state) {
         using Master = decltype(master);
         using Half = decltype(half);
@@ -297,7 +294,7 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
         };
         reflow_run_or_defer(work,
                             destination_offset,
-                            reflow_max_omp_threads,
+                            worker_opt.get_num_threads(),
                             half_params_c,
                             {params_c, grads_c, exp_avg_c},
                             std::move(kernel),

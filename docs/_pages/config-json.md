@@ -799,7 +799,7 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 | Description | Default |
 | ----------- | ------- |
-| By default one optimizer worker team uses every CPU assigned to the rank after the main-thread reservation: one pool thread queues the flushes in order and a persistent native writer team runs them. This default was the fastest configuration in every measurement. A positive integer splits each NUMA-local group into teams of at most that many CPU IDs, which adds a Python task per team and per flush; `state_update_cores: "adaptive"` needs the single team. | `null` |
+| By default one optimizer worker runs Persist and Ready in order using OpenMP on the CPUs assigned to the rank after the main-thread reservation. This default was the fastest configuration in every measurement. A positive integer splits each NUMA-local group into teams of at most that many CPU IDs, which adds a Python task per team and per flush; `state_update_cores: "adaptive"` needs the single team. | `null` |
 
 ***h2d_chunk_size_mib*** (positive integer)
 

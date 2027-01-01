@@ -85,12 +85,12 @@ next fwd:   the async-state worker runs concurrently with the forward; the param
 Streams: `copy_grad_stream` (D2H grads), `_bucketwise_h2d_stream` (H2D updated weights, least
 priority so it never preempts compute), and the standard ZeRO-3 `reduce_and_partition_stream` /
 `__allgather_stream`. Ready, gradient accumulation and Persist use the same CPU worker pool.
-A separate enqueue thread merges ranges and submits work. Batched Ready ranges run on one persistent
-native writer team (`ReadyEngine`): the enqueue thread builds each job, the pool worker opens the batch
-behind the Persist that owns its slot, and the writers walk every job in submission order without a
-fork or join between jobs. A range starts as soon as its own gradient copy has landed, which the
-writers check through a native event without the GIL. Each bucketwise team uses its
-NUMA-local CPU mask, and a worker restores that mask after running Persist.
+A separate enqueue thread merges ranges and prepares Ready jobs. The optimizer worker runs Persist
+and Ready in submission order using OpenMP. Independent Ready jobs queued together share one
+parallel region. The first writer to reach a range waits for its gradient copy on behalf of the
+team. The last writer to finish a chunk submits its H2D copy while other writers can start the next
+chunk. Ready uses the optimizer worker's CPU mask after Persist restores it, even when the enqueue
+thread that prepared the job has a smaller CPU mask.
 
 With `persist_ratio` below `1.0`, the Ready pass of the highest subgroups also stores the FP32 master
 and the moments (a fused commit: 28 bytes per element in one pass instead of 16 for Ready plus 26 for
@@ -226,10 +226,9 @@ the cores physically attached to its GPU; Reflow keeps a launcher's affinity. Ra
 divide the whole host among themselves, node by node and in the order of their GPUs' NUMA nodes; set
 `bind_to_gpu_numa_node: true` to keep an unpinned rank on its GPU's node instead.
 
-One worker team is the default and the fastest configuration measured. The team is one optimizer pool
-thread over all the worker CPUs: it queues the flushes in submission order, and a persistent native
-writer team pinned to the same CPUs runs them, splitting every DMA chunk across all its writers
-without a barrier, so no core waits for a task and no Python runs per core. Splitting the CPUs into
+One worker team is the default and the fastest configuration measured. The optimizer pool
+thread participates in the OpenMP team that splits each DMA chunk across the worker CPUs.
+One thread takes the next job from the batch while the others finish their portions. Splitting the CPUs into
 several teams (`bucketwise_cores_per_worker`) puts a Python task per team on the pool threads, and each
 task contends for the GIL with the launch-bound autograd thread: on a 2-GPU host with 20 cores,
 three or six teams were 10-12% slower than one team on OPT-350m, and cutting each flush into one task
@@ -247,7 +246,7 @@ rejected when main-thread pinning is enabled. The following options allow other 
 | `pin_main_thread` | `true` | Pins the initializing thread to the reserved main CPUs; `engine.destroy()` restores its original affinity. |
 | `bind_to_gpu_numa_node` | `false` | The CPUs of a rank the launcher left unpinned. `false` takes an equal share of the whole host, node by node, in the order of the ranks' GPU nodes; `true` takes the NUMA node of its own GPU (from the PCIe topology), shared with the other GPUs on it. A launcher affinity (`--bind_cores_to_rank`, numactl, taskset) is kept either way. |
 | `worker_core_type` | `"logical"` | `"physical"` uses one logical CPU per remaining physical core. |
-| `bucketwise_cores_per_worker` | `null` | One optimizer worker team over all of the rank's worker CPUs: one pool thread queues the flushes in order and a persistent native writer team runs them, so no Python runs per core. This default was the fastest in every measurement (see below). A positive limit splits each NUMA-local CPU set into teams of at most that size, which `state_update_cores: "adaptive"` cannot pace. |
+| `bucketwise_cores_per_worker` | `null` | One optimizer worker runs Persist and Ready in order with OpenMP on the rank's worker CPUs. This default was the fastest in every measurement (see below). A positive limit splits each NUMA-local CPU set into teams of at most that size, which `state_update_cores: "adaptive"` cannot pace. |
 | `bucketwise_worker_affinity` | `"thread"` | `"task"` assigns CPU masks round-robin; `"thread"` reuses a fixed mask per thread for bucketwise work. Persist temporarily uses its phase-specific mask. |
 | `state_update_cores` | `"adaptive"` | Worker CPU IDs used by the state commit during forward. `"adaptive"` paces the commit to the optimizer pool's idle time: half the cores whenever the slower commit still fits before Ready needs the pool, more cores when no idle time is left; with several optimizer workers the commit uses every worker CPU. An integer caps the commit to that many CPUs; `null` uses all worker CPUs. A commit on every core saturates the memory channels and slows the main thread's forward by up to 14%; on fewer cores it takes that bandwidth only as fast as it must. |
 | `state_update_backward_cores` | `null` | Caps the number of worker CPU IDs used by the state commit during backward; `null` uses all worker CPUs. `state_update_cores` still controls its forward mask. |

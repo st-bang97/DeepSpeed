@@ -419,9 +419,6 @@ int reflow_adam_halfgrad_entry(const char* name,
     if (param_size == 0) { return 0; }
     reflow_check_halfgrad_types(name, params_c, grads_c, half_params ? &half_params_c : nullptr);
 
-    // Honor the worker's CPU affinity to avoid oversubscribing its pinned cores.
-    const unsigned int threads =
-        reflow_resolve_omp_threads(worker_opt.get_num_threads(), reflow_get_available_cpu_count());
     worker_opt.single_ready_writer = work != nullptr;
     auto dispatch = [&](auto master, auto half, auto state) {
         using Master = decltype(master);
@@ -436,7 +433,7 @@ int reflow_adam_halfgrad_entry(const char* name,
                         half_params ? half_params_c.data_ptr<Half>() : static_cast<Half*>(nullptr));
         reflow_run_or_defer(work,
                             destination_offset,
-                            threads,
+                            worker_opt.get_num_threads(),
                             half_params_c,
                             {params_c, grads_c, exp_avg_c, exp_avg_sq_c},
                             std::move(kernel),

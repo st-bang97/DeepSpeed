@@ -1187,7 +1187,8 @@ class TestReflowSharedOptimizerWorker(DistributedTest):
         finally:
             engine.destroy()
 
-    def test_state_committing_work_finishes_after_cancel(self):
+    @pytest.mark.parametrize("chained", [False, True])
+    def test_state_committing_work_finishes_after_cancel(self, chained):
         # A fused Ready that is cancelled still publishes every range: a partial commit could not be told
         # apart from a complete one. A params-only Ready stays cancellable.
         skip_if_reflow_training_unsupported()
@@ -1221,16 +1222,26 @@ class TestReflowSharedOptimizerWorker(DistributedTest):
             native.reflow_adam_update_params_halfgrad(*args, master.clone(), grad, momentum.clone(), variance.clone(),
                                                       plain_source, 0.5, False, False, plain, 0)
             stream.wait_stream(accelerator.current_stream())
-            for job in (fused, plain):
-                assert job.commits_state == (job is fused)
-                job.cancel()
-                job.run(lambda: None)
+            if chained:
+                # Once a successor has been taken, cancelling its params-only head must not
+                # leave the slower writers' portion of a fused commit unfinished.
+                def take_next():
+                    plain.cancel()
+                    return next(pending, None)
+
+                pending = iter([fused])
+                plain.run(take_next)
+            else:
+                for job in (fused, plain):
+                    job.cancel()
+                    job.run(lambda: None)
             stream.synchronize()
             assert torch.equal(destinations[0].cpu(), reference)
             for got, want in zip((master, momentum, variance), expected):
                 assert torch.equal(got, want)
             assert log.spans() == [(0, size)]
-            assert (destinations[1].cpu() == -77).all()
+            if not chained:
+                assert (destinations[1].cpu() == -77).all()
         finally:
             engine.destroy()
 
@@ -1314,9 +1325,7 @@ class TestReflowSharedOptimizerWorker(DistributedTest):
             engine.destroy()
 
     @pytest.mark.parametrize("optimizer_kind,dtype", [("adam", torch.bfloat16), ("lion", torch.float16)])
-    def test_engine_gates_each_range_on_its_own_copy_event(self, optimizer_kind, dtype):
-        # The persistent writer team runs jobs in submission order, waits for a range's own gradient
-        # copy through its native event, skips a cancelled job and publishes every other one exactly.
+    def test_team_gates_each_range_on_its_own_copy_event(self, optimizer_kind, dtype):
         skip_if_reflow_training_unsupported(optimizer_kind)
         accelerator = get_accelerator()
         if accelerator.device_name() != "cuda":
@@ -1333,78 +1342,55 @@ class TestReflowSharedOptimizerWorker(DistributedTest):
             size, chunk = 262151, 65536
             master, grad, momentum, variance = fused_kernel_inputs(size, dtype)
             jobs, destinations, expected = [], [], []
-            # The second job's range waits for a copy that lands only after a long device sleep.
-            with accelerator.stream(copy_stream):
-                torch.cuda._sleep(2_000_000_000)  #ignore-cuda
-                late = native.ReadyEvent(copy_stream)
-                late.record(copy_stream)
-            assert not late.query(), "the device sleep finished before the jobs were built"
-            for step, start in enumerate((0, 5, 16), 1):
-                dst = torch.full((size + 32, ), -77, device=engine.device, dtype=dtype)
+            # Only the second range of the second job needs this copy. Publishing the entire
+            # job when its first range is ready would read the stale gradient.
+            device_grad = grad.to(engine.device)
+            delayed_grad = torch.zeros_like(grad, pin_memory=True)
+            early = native.ReadyEvent(copy_stream)
+            early.record(copy_stream)
+            early.synchronize()
+            late = native.ReadyEvent(copy_stream)
+            for step, start in enumerate((0, 5), 1):
+                length = 2 * size if step == 2 else size
+                dst = torch.full((length + 32, ), -77, device=engine.device, dtype=dtype)
                 source = torch.empty(size + 32, dtype=dtype, pin_memory=True)[start:start + size]
                 reference = torch.empty_like(source, pin_memory=False)
                 job = native.ReadyWork(dst, h2d_stream, chunk)
                 args = [cpu_opt.opt_id, step, 0.1 / step, 0.8, 0.99]
-                if optimizer_kind == "adam":
-                    args.extend((1e-8, 0.01, True, master, grad, momentum, variance))
-                else:
-                    args.extend((0.01, master, grad, momentum))
+                moments = [momentum]
                 flags = [0.5 * step, False]
                 if optimizer_kind == "adam":
+                    args.extend((1e-8, 0.01, True))
+                    moments.append(variance)
                     flags.append(step == 2)
-                update(*args, reference, *flags)
-                update(*args, source, *flags, job, start, late if step == 2 else None)
-                want = torch.full((size + 32, ), -77, dtype=dtype)
+                else:
+                    args.append(0.01)
+                update(*args, master, grad, *moments, reference, *flags)
+                update(*args, master, grad, *moments, source, *flags, job, start, early)
+                want = torch.full((length + 32, ), -77, dtype=dtype)
                 want[start:start + size].copy_(reference)
+                if step == 2:
+                    second = torch.empty_like(source, pin_memory=True)
+                    update(*args, master, delayed_grad, *moments, second, *flags, job, start + size, late)
+                    want[start + size:start + length].copy_(reference)
                 jobs.append(job)
                 destinations.append(dst)
                 expected.append(want)
-            jobs[2].cancel()
             # The destinations are filled on the compute stream; the writers copy on the H2D stream.
             h2d_stream.wait_stream(accelerator.current_stream())
-            team = native.ReadyEngine(4)
-            try:
-                for job in jobs:
-                    team.submit(job)
-                team.wait(jobs[0])
-                team.wait(jobs[1])
-                assert late.query(), "the gated range ran before its copy event completed"
-                team.wait(jobs[2])
-                assert all(job.done() for job in jobs), [job.done() for job in jobs]
-            finally:
-                team.shutdown()
+            copy_stream.wait_stream(accelerator.current_stream())
+            with accelerator.stream(copy_stream):
+                torch.cuda._sleep(2_000_000_000)  #ignore-cuda
+                delayed_grad.copy_(device_grad, non_blocking=True)
+                late.record(copy_stream)
+            assert not late.query()
+            pending = iter(jobs)
+            next(pending).run(lambda: next(pending, None))
             h2d_stream.synchronize()
-            for index, (dst, want) in enumerate(zip(destinations[:2], expected[:2])):
-                got = dst.cpu()
-                mismatch = (got != want).nonzero().flatten()[:8]
-                assert torch.equal(got,
-                                   want), (index, mismatch.tolist(), got[mismatch].tolist(), want[mismatch].tolist())
-            assert (destinations[2].cpu() == -77).all(), "the cancelled job wrote its destination"
-            # A shut-down team rejects new work instead of hanging a waiter.
-            with pytest.raises(RuntimeError):
-                team.submit(native.ReadyWork(destinations[0], h2d_stream, chunk))
+            for dst, want in zip(destinations, expected):
+                assert torch.equal(dst.cpu(), want)
         finally:
             engine.destroy()
-
-    def test_engine_is_created_on_the_pool_thread_and_not_after_destroy(self):
-        # The writer team inherits the pool thread's CPU mask, so it is created there and only there,
-        # and a destroyed optimizer must not quietly grow a new team from a straggling enqueue.
-        skip_if_reflow_training_unsupported("adam")
-        model = SimpleModel(hidden_dim=16)
-        config = get_variant_config(True, "adam")
-        engine, opt, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
-        try:
-            assert opt._ready_engine_handle is None
-            with pytest.raises(RuntimeError, match="pool thread"):
-                opt._ready_engine()
-            created = opt._bucketwise_update_executor.submit(opt._ready_engine).result()
-            assert created is opt._ready_engine_handle is not None
-            assert created.threads >= 1
-        finally:
-            engine.destroy()
-        assert opt._ready_engine_handle is None
-        with pytest.raises(RuntimeError, match="shut down"):
-            opt._ready_engine()
 
     def test_cancelled_chunk_keeps_prior_h2d_and_range_gaps(self):
         # Cancellation can happen after a prefix has reached the copy stream but before
