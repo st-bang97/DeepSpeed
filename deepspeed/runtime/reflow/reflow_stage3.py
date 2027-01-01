@@ -26,8 +26,9 @@ from deepspeed.runtime.zero.partitioned_param_coordinator import iter_params
 from deepspeed.runtime.zero.stage3 import (DeepSpeedZeroOptimizer_Stage3, INIT_OPTIMIZER_TIMER,
                                            PARTIAL_OFFLOAD_NO_BIAS_CORRECTION)
 from deepspeed.runtime.zero.utils import get_norm_dtype
-from deepspeed.runtime.utils import (combine_grad_norm_groups, has_inf_or_nan, is_invalid_grad_norm,
-                                     is_model_parallel_parameter, mask_nan_or_inf_with_val_inplace)
+from deepspeed.runtime.utils import (combine_grad_norm_groups, get_tp_replicated_flat_range, has_inf_or_nan,
+                                     is_invalid_grad_norm, is_model_parallel_parameter,
+                                     mask_nan_or_inf_with_val_inplace)
 from deepspeed.utils import log_dist, logger, z3_leaf_module
 from deepspeed.utils.nvtx import instrument_w_nvtx
 
@@ -111,7 +112,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_fused_from_clipped = []
         self._reflow_fusable_counts = []
         # Whether a parameter's partition on this rank holds real data; fixed after construction.
-        self._reflow_real_data_params = {}
+        self._reflow_valid_grad_numel = {}
         # One multi-tensor norm per bucket instead of a copy and four launches per parameter on the autograd thread.
         self._reflow_batched_norms = self._reflow_probe_batched_norms()
         self._reflow_commit_logs = []
@@ -869,9 +870,17 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if norm_waits_copy_stream:
                 # A sum accumulated on the copy stream (a device sub-group) is read here.
                 current_stream.wait_stream(copy_grad_stream)
-            norms = torch._foreach_norm([view for _, view in batched_norms], 2, dtype=get_norm_dtype())
-            for (param_id, _), norm in zip(batched_norms, norms):
-                self.norm_for_param_grads[param_id] = norm
+            norm_ids, norm_inputs = [], []
+            for param, param_id, grad in batched_norms:
+                if self.model_parallel_rank > 0 and get_tp_replicated_flat_range(param) is not None:
+                    # Replicated slices still contribute nonfinite values even when excluded from the norm.
+                    self.norm_for_param_grads[param_id] = self._param_partition_norm2(param, grad)
+                    continue
+                norm_ids.append(param_id)
+                norm_inputs.append(grad)
+            if norm_inputs:
+                norms = torch._foreach_norm(norm_inputs, 2, dtype=get_norm_dtype())
+                self.norm_for_param_grads.update(zip(norm_ids, norms))
         return buffers
 
     def _partition_bucket_grads(self, params_to_release, grad_partitions, param_ids, current_stream, is_boundary,
@@ -905,11 +914,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         for param, grad_partition, param_id in zip(params_to_release, grad_partitions, param_ids):
             copy_event = None
 
-            contains_real_data = self._reflow_real_data_params.get(param_id)
-            if contains_real_data is None:
-                contains_real_data = param.partition_numel() * self._get_param_partition_rank(param) < param.ds_numel
-                self._reflow_real_data_params[param_id] = contains_real_data
-            if not contains_real_data:
+            valid_numel = self._reflow_valid_grad_numel.get(param_id)
+            if valid_numel is None:
+                valid_partition, _ = self._valid_param_grad_partition(param, grad_partition)
+                valid_numel = 0 if valid_partition is None else valid_partition.numel()
+                self._reflow_valid_grad_numel[param_id] = valid_numel
+            if not valid_numel:
                 param.grad = None
                 continue
 
@@ -1085,14 +1095,17 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     enqueues.append((sub_group_id, dest_offset, grad_numel, copy_event, stage_checkpoint))
                 if batched_norms is not None:
                     # Norms run together after the loop, still on the bucket's producer stream before its next write.
-                    batched_norms.append((param_id, grad_buffer.view(-1)))
+                    norm_input = grad_buffer.view(-1)
+                    if valid_numel < grad_numel:
+                        norm_input = norm_input[:valid_numel]
+                    batched_norms.append((param, param_id, norm_input))
                 else:
                     if norm_staging is not None and grad_numel <= norm_staging.numel():
                         # The copy and the norm both run on the bucket's producer stream before its next write.
                         norm_input = norm_staging[:grad_numel]
                         norm_input.copy_(grad_buffer.view(-1))
                         grad_buffer = norm_input
-                    self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(grad_buffer)
+                    self.norm_for_param_grads[param_id] = self._param_partition_norm2(param, grad_buffer)
 
             if not is_sync_device:
                 if param.grad is not None:
@@ -1642,7 +1655,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 # A local gradient setter can leave a norm from an earlier micro-step.
                 self._wait_for_accum_gradient(param_id)
                 grad_for_norm = grad_buffer.to(get_accelerator().current_device_name(), non_blocking=True)
-                self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(grad_for_norm)
+                self.norm_for_param_grads[param_id] = self._param_partition_norm2(self.param_dict[param_id],
+                                                                                  grad_for_norm)
             self._pending_grad_ready = True
             if sub_group_id in self._reflow_ready_set:
                 # Checkpointed gradients with a final norm have no backward or norm computation left
@@ -2694,7 +2708,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
     def _write_gradient_partition(self, param_id, gradient, rounded):
         # Compute the norm from the rounded values that Ready and Persist will actually read.
-        norm = self._constant_buffered_norm2(rounded.to(get_accelerator().current_device_name()))
+        rounded_device = rounded.to(get_accelerator().current_device_name())
+        norm = self._param_partition_norm2(self.param_dict[param_id], rounded_device)
         # The caller joined the readers of this range. If it is still pending, step() would flush it and
         # then run it again for the edit, which a fused Ready must not do twice; if it was flushed, a
         # fused Ready may have committed it from the gradient about to be replaced.

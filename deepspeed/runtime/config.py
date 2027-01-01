@@ -4,7 +4,7 @@
 # DeepSpeed Team
 
 import os
-from typing import Union
+from typing import Optional, Union
 from enum import Enum
 
 import torch
@@ -177,8 +177,8 @@ def get_expert_parallel_config(param_dict):
 
 
 def get_quantization_config(param_dict):
-    from deepspeed.runtime.quantization.config import get_quantization_config as _get_quantization_config
-    return _get_quantization_config(param_dict)
+    from deepspeed.runtime.quantization.config import get_quantization_config as parse_quantization
+    return parse_quantization(param_dict)
 
 
 def get_torch_autocast_enabled(param_dict):
@@ -379,6 +379,24 @@ def get_hybrid_engine_config(param_dict):
     return hybrid_engine_config
 
 
+class AffineTransferConfig(DeepSpeedConfigModel):
+    """Settings of the live transfers planned on affine maps, such as ``weight_sync``."""
+
+    staging_bytes_per_peer: int = Field(8 << 20, gt=0)
+    """ Bytes a process may stage per peer, in each direction, at one time. """
+
+    verify: bool = False
+    """ After each transfer, compare a digest of what every process received with one of what was sent. """
+
+    calibration_file: Optional[str] = None
+    """ A ``calibrate_links`` result saved as JSON, measured with ``path_of=node_path_of(...)``. Data that several
+    processes hold is then read over the links that finish soonest. """
+
+
+def get_affine_transfer_config(param_dict):
+    return AffineTransferConfig(**param_dict.get("affine_transfer", {}))
+
+
 def get_expert_data_topo_config(param_dict):
     return get_scalar_param(param_dict, USE_DATA_BEFORE_EXPERT_PARALLEL, USE_DATA_BEFORE_EXPERT_PARALLEL_DEFAULT)
 
@@ -462,7 +480,8 @@ class DeepSpeedConfig(object):
 
         try:
             self.global_rank = dist.get_rank()
-            if mpu is not None:
+            from deepspeed.utils.groups import TensorParallelGroups
+            if mpu is not None and (not isinstance(mpu, TensorParallelGroups) or mpu.from_explicit_mpu):
                 # Ulysses SP
                 if not hasattr(mpu, "get_data_parallel_world_size"):
                     self.world_size = dist.get_world_size() / mpu.get_sequence_parallel_world_size()
@@ -471,7 +490,8 @@ class DeepSpeedConfig(object):
             elif mesh_device is not None:
                 self.world_size = dist.get_world_size(mesh_device.get_group(mesh_dim="data_parallel"))
             else:
-                # HF zero.init case where there is no mpu
+                # HF zero.init case where there is no mpu. An engine's TensorParallelGroups keep the batch sizes
+                # of an AutoTP engine without an mpu (#9081).
                 if "sequence_parallel_size" in config:
                     self.world_size = dist.get_world_size() / config["sequence_parallel_size"]
                 else:
@@ -545,6 +565,7 @@ class DeepSpeedConfig(object):
 
         self.use_data_before_expert_parallel_ = get_expert_data_topo_config(param_dict)
         self.hybrid_engine = get_hybrid_engine_config(param_dict)
+        self.affine_transfer_config = get_affine_transfer_config(param_dict)
 
         self.pipeline = get_pipeline_config(param_dict)
         self.quantization_config = get_quantization_config(param_dict)
@@ -558,6 +579,9 @@ class DeepSpeedConfig(object):
         self.checkpoint_tag_validation_fail = validation_mode == ValidationMode.FAIL
         self.load_universal_checkpoint = checkpoint_params.get(LOAD_UNIVERSAL_CHECKPOINT,
                                                                LOAD_UNIVERSAL_CHECKPOINT_DEFAULT)
+
+        self.universal_skip_expert_fp32 = checkpoint_params.get(UNIVERSAL_SKIP_EXPERT_FP32,
+                                                                UNIVERSAL_SKIP_EXPERT_FP32_DEFAULT)
 
         self.use_node_local_storage = checkpoint_params.get(USE_NODE_LOCAL_STORAGE_CHECKPOINT,
                                                             USE_NODE_LOCAL_STORAGE_CHECKPOINT_DEFAULT)

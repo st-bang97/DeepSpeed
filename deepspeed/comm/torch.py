@@ -7,6 +7,7 @@ import deepspeed
 from deepspeed import utils
 from packaging import version
 import inspect
+import weakref
 
 from .utils import *
 from .backend import *
@@ -78,6 +79,19 @@ def build_shm_op():
     shm_cpp_module = builder.load()
     print(f'DeepSpeed {builder.absolute_name()} built successfully')
     return shm_cpp_module
+
+
+# The native extension can only map one WORLD process group per process.
+_shm_world_group = None
+
+
+def init_shm_vector_kernel_level(shm_op, world_group, world_size, rank):
+    global _shm_world_group
+    if _shm_world_group is None and shm_op.initialize(world_size, rank):
+        _shm_world_group = weakref.ref(world_group)
+    if _shm_world_group is not None and _shm_world_group() is world_group:
+        return shm_op.vector_kernel_level()
+    return 0
 
 
 def has_coalescing_manager():
@@ -257,12 +271,11 @@ class TorchBackend(Backend):
         # The idea is to fake that dist backend is initialized even when
         # it is not so we can run on a single GPU without doing any init_process_group
         self.single_gpu_mode = True
+        self.timeout = timeout
         self.init_process_group(backend, timeout, init_method, rank, world_size)
-        if self.shm_comm_op != None:
-            self.shm_comm_op.initialize(self.get_world_size(), self.get_rank())
-            # bf16/fp16 shm reduce kernels need avx512bw and fp32 needs avx2; without
-            # the ISA the kernel faults and its peers hang on the shm flags.
-            self.shm_vector_kernel_level = self.shm_comm_op.vector_kernel_level()
+        if self.shm_comm_op is not None:
+            self.shm_vector_kernel_level = init_shm_vector_kernel_level(self.shm_comm_op, self.get_world_group(),
+                                                                        self.get_world_size(), self.get_rank())
         # Best-effort SDMA (mori) backend acquisition.  Stays None on
         # non-AMD/ROCm or when mori is unavailable; in that case
         # all_gather_into_tensor below transparently falls through to
@@ -373,7 +386,10 @@ class TorchBackend(Backend):
             # or sibling subgroups' partial sums get combined (a subgroup with
             # full world size is necessarily the world itself, hence the check).
             if use_ds_op:
-                use_ds_op = torch.distributed.get_world_size(group=group) == torch.distributed.get_world_size()
+                # A replacement WORLD can have the same size but different ranks or hosts.
+                world_group = self.get_world_group()
+                use_ds_op = (world_group is not None and _shm_world_group is not None
+                             and _shm_world_group() is world_group and world_size == self.get_world_size())
         if not use_ds_op:
             op = self._reduce_op(op)
             return torch.distributed.all_reduce(tensor=tensor, op=op, group=group, async_op=False)
@@ -613,7 +629,8 @@ class TorchBackend(Backend):
 
     def new_group(self, ranks):
         _ensure_gloo_subgroup_split()
-        return torch.distributed.new_group(ranks)
+        # DeepSpeed's groups use the init_distributed timeout, which may differ from a caller-created default group's.
+        return torch.distributed.new_group(ranks, timeout=self.timeout)
 
     def get_global_rank(self, group, group_rank):
         if hasattr(torch.distributed.distributed_c10d, "get_global_rank"):
@@ -671,21 +688,66 @@ class TorchBackend(Backend):
         from torch.distributed._symmetric_memory import enable_symm_mem_for_group
         return enable_symm_mem_for_group(group_name)
 
-    def symm_mem_empty(self, numel, dtype):
-        """Allocate ``numel`` elements that ``symm_mem_rendezvous`` can then share with a group."""
+    def symm_mem_empty(self, numel, dtype, backend=None):
+        """Allocate ``numel`` elements that ``symm_mem_rendezvous`` can then share with a group.
+
+        ``backend`` selects torch's symmetric-memory backend, which is process-wide and fixed by the first
+        allocation in the process.
+        """
         if not required_torch_version(min_version=2.5):
             raise RuntimeError(f"Torch version must be 2.5 or higher to use symmetric memory. "
                                f"Current version: {torch.__version__}")
         import torch.distributed._symmetric_memory as symm_mem
         if not (hasattr(symm_mem, 'empty') and hasattr(symm_mem, 'rendezvous')):
             raise RuntimeError(f"symmetric memory allocation is not available in torch {torch.__version__}")
-        return symm_mem.empty(numel, dtype=dtype, device=get_accelerator().current_device_name())
+        device = get_accelerator().current_device_name()
+        if backend is not None and symm_mem.get_backend(device) != backend:
+            symm_mem.set_backend(backend)
+        return symm_mem.empty(numel, dtype=dtype, device=device)
 
     def symm_mem_rendezvous(self, buffer, group=None):
         """Exchange handles of ``buffer`` with every member of ``group``; collective."""
         import torch.distributed._symmetric_memory as symm_mem
         group = group if group is not None else torch.distributed.group.WORLD
         return symm_mem.rendezvous(buffer, group.group_name)
+
+    def symm_mem_handle_at(self, buffer, byte_offset, nbytes, group=None):
+        """A handle for ``nbytes`` at ``byte_offset`` of a rendezvoused ``buffer``, made by this process alone.
+
+        A put lands at its handle's offset in the peer's buffer. Handles are cached by storage address, so a
+        view would get the buffer's own handle at offset 0; a storage that starts at the offset gets its own.
+        """
+        import torch.distributed._symmetric_memory as symm_mem
+        group = group if group is not None else torch.distributed.group.WORLD
+        storage = torch._C._construct_storage_from_data_pointer(buffer.data_ptr() + byte_offset, buffer.device, nbytes)
+        region = torch.empty(0, dtype=torch.uint8, device=buffer.device).set_(storage, 0, (nbytes, ))
+        return symm_mem.rendezvous(region, group.group_name)
+
+    def symm_mem_put_signals(self, puts, group=None):
+        """For each ``(source, handle, peer)``, write ``source``, which lies in a rendezvoused buffer, to
+        ``peer`` at ``handle``'s offset, then raise one signal at ``peer``; ordered on the current stream.
+
+        The puts are issued in one *CCL group call, so *CCL sends them to all peers at once instead of
+        one after another.
+        """
+        import torch.distributed._symmetric_memory as symm_mem
+        group = group if group is not None else torch.distributed.group.WORLD
+        ccl = group._get_backend(torch.device(get_accelerator().current_device_name()))
+        ccl._group_start()
+        try:
+            for source, handle, peer in puts:
+                symm_mem.put_signal(source, handle, peer)
+        finally:
+            ccl._group_end()
+
+    def symm_mem_wait_signal(self, handle, peer):
+        """Hold the current stream until one signal from ``peer`` arrives, and consume it."""
+        import torch.distributed._symmetric_memory as symm_mem
+        symm_mem.wait_signal(handle, peer)
+
+    def symm_mem_mapped_peers(self, handle):
+        """The group ranks, this process included, whose buffer of ``handle`` this process has mapped."""
+        return [peer for peer, address in enumerate(handle.buffer_ptrs) if address]
 
     def symm_mem_peer_tensor(self, handle, peer, numel, dtype):
         """``peer``'s symmetric buffer as a tensor on this process's device."""
