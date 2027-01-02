@@ -2470,13 +2470,13 @@ class TestReflowRejectsUnsupportedClientOptimizer(DistributedTest):
             deepspeed.initialize(model=model, optimizer=client_optimizer, lr_scheduler=scheduler, config=config)
 
 
-@pytest.mark.parametrize("failure_source", ["accumulate", "enqueue"])
+@pytest.mark.parametrize("failure_source, single", [("accumulate", False), ("enqueue", False), ("accumulate", True)])
 @needs_gpu_accelerator
 class TestReflowAsyncWorkerFailures(DistributedTest):
     world_size = [1, 2]
     non_daemonic_procs = True
 
-    def test_step_reports_worker_error(self, failure_source):
+    def test_step_reports_worker_error(self, failure_source, single, monkeypatch):
         # A failed CPU accumulation or enqueue must abort the public step on every rank.
         skip_if_reflow_training_unsupported()
         message = f"injected {failure_source} failure"
@@ -2493,9 +2493,14 @@ class TestReflowAsyncWorkerFailures(DistributedTest):
         config = get_offload_clip_config(reflow=True, gradient_clipping=0.0)
         # Three micro-steps exercise the CPU accumulation worker between the first and boundary steps.
         config["gradient_accumulation_steps"] = 3
+        if single:
+            monkeypatch.setenv("REFLOW_SINGLE_GRAD_BUFFER", "1")
+            config["zero_optimization"]["offload_param"] = {"device": "cpu", "pin_memory": True}
         batches = make_batches(16, count=3)
         engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
         try:
+            if single:
+                assert engine.optimizer._single_grad_buffer
             with failure_patch:
                 for step, (inputs, labels) in enumerate(batches):
                     loss = engine(inputs, labels)
@@ -2773,12 +2778,12 @@ class TestReflowStateReadAfterStep(DistributedTest):
                     assert torch.equal(got, want), f"{name}[{index}] differs after step {step}"
 
 
-@pytest.mark.parametrize("gradient_accumulation_steps", [4, 8])
-@pytest.mark.parametrize("precision", ["bf16", "fp16"])
 @needs_gpu_accelerator
 class TestReflowAccumulationBufferReuse(DistributedTest):
     world_size = 1
 
+    @pytest.mark.parametrize("gradient_accumulation_steps", [4, 8])
+    @pytest.mark.parametrize("precision", ["bf16", "fp16"])
     def test_matches_zero_offload(self, gradient_accumulation_steps, precision):
         # Repeated updates with many parameters in one subgroup catch scratch buffers reused before CPU reads finish.
         skip_if_reflow_training_unsupported()
@@ -2807,43 +2812,131 @@ class TestReflowAccumulationBufferReuse(DistributedTest):
                 for want, got in zip(expected_tensors, actual_tensors):
                     assert torch.equal(got, want)
 
+    @pytest.mark.parametrize("gas, precision, ratio, clip", [(1, "bf16", 1., 0.1), (2, "fp16", 0., 0.),
+                                                             (4, "bf16", "gap", 0.), (8, "fp16", 0.5, 0.1)])
+    def test_single_buffer_matches_double_buffer(self, gas, precision, ratio, clip, monkeypatch):
+        skip_if_reflow_training_unsupported()
+        if precision == "fp16" and not get_accelerator().is_fp16_supported():
+            pytest.skip("requires FP16 support")
+        torch.manual_seed(1234)
+        dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+        model = ConditionalGradientModel(width=32) if gas == 4 else SimpleModel(hidden_dim=32, nlayers=3)
+        batches = make_batches(32, count=3 * gas, dtype=dtype)
+
+        def run(single):
+            monkeypatch.setenv("REFLOW_SINGLE_GRAD_BUFFER", "1" if single else "0")
+            # Some parameter partitions exceed this bucket and must still accumulate bitwise exactly.
+            config = get_fused_commit_config(True, ratio, precision, gradient_clipping=clip, reduce_bucket_size=256)
+            config["gradient_accumulation_steps"] = gas
+            config["zero_optimization"]["offload_param"] = {"device": "cpu", "pin_memory": True}
+            if gas == 8:
+                config["zero_optimization"]["reflow"]["bucketwise_cores_per_worker"] = 8
+            engine, opt, _, _ = deepspeed.initialize(model=copy.deepcopy(model), config=config)
+            tensors, metadata = [], []
+            try:
+                assert opt._single_grad_buffer == single
+                if single:
+                    assert all(len(slots) == 1 for slots in opt._cpu_grad_double_buffers)
+                for index, (inputs, labels) in enumerate(batches):
+                    loss = engine(inputs, index % gas < 2 if gas == 4 else labels)
+                    tensors.append(loss.detach().clone())
+                    engine.backward(loss)
+                    boundary = engine.is_gradient_accumulation_boundary()
+                    if gas == 4 and index == 1:
+                        weight = engine.module.always.weight
+                        safe_set_local_grad(weight,
+                                            torch.full((weight.partition_numel(), ), 0.125, device=engine.device))
+                    if gas == 8 and index == 2 * gas - 1:
+                        weight = engine.module.linears[0].weight
+                        safe_set_local_grad(
+                            weight, torch.full((weight.partition_numel(), ), float("nan"), device=engine.device))
+                    if boundary or (gas > 2 and index % gas == 1):
+                        tensors.extend(safe_get_local_grad(p).clone() for p in engine.module.parameters())
+                    if ratio == "gap" and boundary and index >= gas:
+                        # Give each rank a stable deadline relative to its own previous Persist job.
+                        _, future, started = opt._reflow_last_commit
+                        if future is not None:
+                            started, elapsed, _ = future.result()
+                            opt._reflow_window_first_task_at = started + (0.5 * elapsed if dist.get_rank() else 0)
+                    engine.step()
+                    if boundary:
+                        metadata.append((float(engine.get_global_grad_norm()), engine.skipped_steps))
+                        metadata.append(tuple(int(state["step"]) for state in opt.optimizer.state.values()))
+                        for group in master_and_moments(engine.module.parameters()):
+                            tensors.extend(group)
+                if single and gas > 2:
+                    scratch = opt._grad_scratch
+                    assert scratch
+                    assert all(chunk.numel() <= 256 and get_accelerator().is_pinned(chunk) for chunk in scratch)
+                if ratio == "gap":
+                    assert (opt._reflow_persist_budgets[False] > 0) == bool(dist.get_rank())
+                assert engine.skipped_steps == int(gas == 8)
+                return tensors, metadata
+            finally:
+                engine.destroy()
+
+        expected, expected_metadata = run(False)
+        actual, actual_metadata = run(True)
+        assert actual_metadata == expected_metadata
+        for want, got in zip(expected, actual):
+            torch.testing.assert_close(got, want, atol=0, rtol=0, equal_nan=True)
+
 
 class TestReflowAccumulationBufferReuseDistributed(TestReflowAccumulationBufferReuse):
     world_size = 2
 
 
-@pytest.mark.parametrize("gas", [1, 3])
+@pytest.mark.parametrize("gas, single, multi_worker", [(1, True, False), (3, False, False), (6, True, False),
+                                                       (3, True, True)])
 @needs_gpu_accelerator
 class TestReflowPersistReuseDeadline(DistributedTest):
     world_size = 1
 
-    def test_deadline_precedes_blocking_gradient_slot_reuse(self, gas, monkeypatch):
+    def test_deadline_precedes_blocking_gradient_slot_reuse(self, gas, single, multi_worker, monkeypatch):
         skip_if_reflow_training_unsupported()
         if not hasattr(os, "sched_getaffinity"):
             pytest.skip("requires Linux CPU affinity")
         config = get_state_read_config(reflow=True, gradient_accumulation_steps=gas, warmup_lr=False)
-        if gas == 1:
+        if single:
             monkeypatch.setenv("REFLOW_SINGLE_GRAD_BUFFER", "1")
             config["zero_optimization"]["offload_param"] = {"device": "cpu", "pin_memory": True}
         torch.manual_seed(1234)
-        model = SimpleModel(hidden_dim=32, nlayers=2)
-        batches = make_batches(32, count=2 * gas)
+        if multi_worker:
+            config["zero_optimization"]["reflow"] = {
+                "bucketwise_cores_per_worker": 1,
+                "state_update_cores": 1,
+                "state_update_backward_cores": 1,
+            }
+        stage_conflict = single and gas > 1
+        hidden_dim = 16 if stage_conflict else 32
+        model = SimpleModel(hidden_dim=hidden_dim, nlayers=3 if stage_conflict else 2)
+        batches = make_batches(hidden_dim, count=2 * gas)
         engine, opt, _, _ = deepspeed.initialize(model=model, config=config)
         release = threading.Event()
         entered = threading.Event()
         masks = {}
         try:
-            assert opt._single_grad_buffer == (gas == 1)
+            assert opt._single_grad_buffer == single
+            if multi_worker and opt._bucketwise_single_worker:
+                pytest.skip("requires multiple optimizer worker cores")
+            if stage_conflict:
+                # Leave multiple Persist slices and some fused ranges in the same subgroup.
+                opt._reflow_persist_budgets[False] = sum(opt._reflow_fusable_counts) * 4 // 5
+                opt._reflow_plan_fused_window()
             native = opt.optimizer.ds_opt_adam
             state_update = native.reflow_adam_update_state_halfgrad
 
             def blocked_update(*args, **kwargs):
+                first = not masks
                 masks.setdefault(opt._state_commit_overlaps_forward, os.sched_getaffinity(0))
+                if first and stage_conflict:
+                    return state_update(*args, **kwargs)
                 entered.set()
                 assert release.wait(timeout=10)
                 return state_update(*args, **kwargs)
 
-            monkeypatch.setattr("deepspeed.runtime.reflow.reflow_stage3._STATE_COMMIT_SLICE_ELEMS", 512)
+            monkeypatch.setattr("deepspeed.runtime.reflow.reflow_stage3._STATE_COMMIT_SLICE_ELEMS",
+                                256 if stage_conflict else 512)
             monkeypatch.setattr(native, "reflow_adam_update_state_halfgrad", blocked_update)
             for inputs, labels in batches[:gas]:
                 engine.backward(engine(inputs, labels))
@@ -2853,18 +2946,59 @@ class TestReflowPersistReuseDeadline(DistributedTest):
             future = opt._last_state_update_future
             result = future.result
             deadlines = []
+            main_thread = threading.get_ident()
 
             def join(*args, **kwargs):
-                deadlines.append(opt._reflow_window_first_task_at)
-                release.set()
+                if threading.get_ident() == main_thread:
+                    deadlines.append(opt._reflow_window_first_task_at)
+                    release.set()
                 return result(*args, **kwargs)
 
             monkeypatch.setattr(future, "result", join)
-            for inputs, labels in batches[gas:]:
+            start = gas
+            if stage_conflict:
+                slot = opt._cpu_grad_double_buffers[0][0]
+                previous = slot.clone()
+                ranges, consumed = opt._persist_grad_reads[0]
+                unread = reflow_utils.intersect_ranges(ranges, consumed, slot.numel() - consumed)
+                assert consumed and unread
+                engine.backward(engine(*batches[start]))
+                opt.copy_grad_stream.synchronize()
+                assert not release.is_set() and not future.done()
+                assert any(not work[0].done() for work in opt._grad_scratch_inflight.values())
+                assert opt._reflow_window_first_task_at is not None
+                for offset, size in unread:
+                    assert torch.equal(slot[offset:offset + size], previous[offset:offset + size])
+                # Both an already-consumed prefix and a fused tail are free before the subgroup completes.
+                assert not torch.equal(slot[:consumed], previous[:consumed])
+                tail = sum(unread[-1])
+                assert not torch.equal(slot[tail:], previous[tail:])
+                if gas == 6:
+                    # Every intermediate backward must finish while Persist holds the first scratch consumer.
+                    # A blocking checkout used to join the oldest chunk after four outstanding chunks.
+                    scratch_future = next(iter(opt._grad_scratch_inflight.values()))[0]
+                    scratch_result = scratch_future.result
+
+                    def reuse(*args, **kwargs):
+                        release.set()
+                        return scratch_result(*args, **kwargs)
+
+                    monkeypatch.setattr(scratch_future, "result", reuse)
+                    for _ in range(1, gas - 1):
+                        engine.step()
+                        start += 1
+                        engine.backward(engine(*batches[start]))
+                        assert not release.is_set()
+                    assert not scratch_future.done()
+                release.set()
+                engine.step()
+                start += 1
+            for inputs, labels in batches[start:]:
                 engine.backward(engine(inputs, labels))
                 engine.step()
             assert deadlines and deadlines[0] is not None
-            assert masks == {True: opt._worker_cpu_affinity_mask, False: opt._worker_cpu_affinity_mask}
+            expected = opt._state_update_cpu_affinity_mask if multi_worker else opt._worker_cpu_affinity_mask
+            assert masks == {True: expected, False: expected}
             assert all(int(state["step"]) == 2 for state in opt.optimizer.state.values())
         finally:
             release.set()
@@ -3135,9 +3269,10 @@ class TestReflowReentrantGradients(DistributedTest):
     @pytest.mark.parametrize("gradient_accumulation_steps, clip, precision, offload_params",
                              [(1, 0., "bf16", False), (1, 1000., "bf16", False), (2, 0.1, "bf16", False),
                               (1, 0.0001, "fp16", False), (1, 0., "fp16", False),
-                              pytest.param(2, 0.1, "bf16", True, id="cpu-partitions-bf16"),
+                              pytest.param(4, 0.1, "bf16", True, id="cpu-partitions-bf16"),
                               pytest.param(1, 0., "fp16", True, id="cpu-partitions-fp16")])
-    def test_matches_zero_offload(self, optimizer_kind, gradient_accumulation_steps, clip, precision, offload_params):
+    def test_matches_zero_offload(self, optimizer_kind, gradient_accumulation_steps, clip, precision, offload_params,
+                                  monkeypatch):
         skip_if_reflow_training_unsupported(optimizer_kind)
 
         def run(reflow):
@@ -3146,6 +3281,7 @@ class TestReflowReentrantGradients(DistributedTest):
             config = get_variant_config(reflow, optimizer_kind)
             if offload_params:
                 config["zero_optimization"]["offload_param"] = {"device": "cpu", "pin_memory": True}
+                monkeypatch.setenv("REFLOW_SINGLE_GRAD_BUFFER", "1" if reflow else "0")
             config["data_types"] = {"grad_accum_dtype": precision}
             dtype = torch.bfloat16
             if precision == "fp16":
@@ -3158,6 +3294,8 @@ class TestReflowReentrantGradients(DistributedTest):
             engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
             snapshots = []
             try:
+                if reflow and offload_params:
+                    assert engine.optimizer._single_grad_buffer
                 for step in range(3):
                     for micro_step in range(gradient_accumulation_steps):
                         torch.manual_seed(900 + step * gradient_accumulation_steps + micro_step)

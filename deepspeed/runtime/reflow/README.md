@@ -324,18 +324,19 @@ spike at init is unchanged (orthogonal to Reflow — use `zero.Init()` to avoid 
 
 ---
 
-## Gradient buffers (double by default; single is not fully implemented)
+## Gradient buffers
 
-Each subgroup keeps a **double** half-precision grad buffer on the CPU: an active slot the next
-backward writes into, and a pending slot the previous step's async state commit is still reading.
-`step()` flips the two, so the background commit never sees gradients from a later iteration. This is
-the default and the only fully supported path.
+By default each subgroup keeps two CPU gradient slots. The next backward can write one while
+Persist still reads the other, and `step()` flips their roles.
 
-`REFLOW_SINGLE_GRAD_BUFFER=1` enables a **single** grad buffer prototype that is not fully implemented
-yet. With `offload_param: cpu`, one slot only duplicates the CPU parameter source, so the prototype
-writes the updated BF16 params straight into that source and saves ~2 bytes/param. It has been
-checked only with `offload_param: cpu` and `gradient_accumulation_steps: 1`; any other run (gradient
-accumulation, params on GPU, NVMe offload) logs a warning and falls back to the double buffer.
+`REFLOW_SINGLE_GRAD_BUFFER=1` uses the resident CPU parameter buffer for Ready's output, so one
+model-sized gradient slot suffices even with gradient accumulation. Intermediate additions and
+first gradients that overlap a pending Persist read use reusable pinned chunks sized to each rank's
+reduced buckets. Larger gradients are staged in pieces capped by the reduction bucket size. The
+pool allocates another chunk when all allocated chunks are busy. Peak pinned scratch usage follows
+the backlog of D2H transfers and CPU accumulation work. Independent ranges copy directly into the
+gradient slot. All subgroups must have resident CPU parameters and optimizer state. Other placements
+use two slots with a warning.
 
 ---
 
@@ -423,7 +424,7 @@ fell from ~1700 ms to ~120 ms once the bucketwise workers ran concurrently.
 
 | Env var | Effect |
 |---|---|
-| `REFLOW_SINGLE_GRAD_BUFFER=1` | Use the single grad buffer prototype (not fully implemented; see "Gradient buffers"). Unsupported runs fall back to the double buffer with a warning. Default off (double buffer). |
+| `REFLOW_SINGLE_GRAD_BUFFER=1` | Use one gradient slot with resident CPU parameters and optimizer state. Unsupported runs fall back to two slots. Default off. |
 | `DS_REFLOW_SYNC_H2D_BEFORE_FORWARD=0` | Skip the host sync on the bucketwise H2D weight copies in `step()`. The sync keeps the next forward's parameter all-gather from reading a partition before its write-back lands, so leave it on except for measurement. Default on. |
 
 ---

@@ -105,6 +105,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._ipg_read_events = {}
         self._last_state_update_future = None
         self._pending_state_updates_by_subgroup = {}
+        self._persist_grad_reads = {}
         self._state_commit_overlaps_forward = False
         self._main_thread_affinity = None
         # Fused commit bookkeeping for one gradient window; sized by _reflow_setup_persist_budget.
@@ -124,11 +125,15 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_plan_logged = False
         # The previous asynchronous gap sample and the outcome of the step that submitted it.
         self._reflow_last_commit = None
-        # Prototype, not fully implemented; the double grad buffer is the default. With offload_param='cpu' one
-        # grad slot only duplicates fp16_partitioned_groups_flat, so this writes the FP16 params there and saves
-        # ~2 bytes/param. Read before super().__init__, whose initialize_optimizer_states sizes the buffers.
-        # Unsupported runs fall back with a warning (see _resolve_single_grad_buffer_eligibility).
+        # A CPU parameter buffer can also hold Ready's output, leaving one model-sized gradient slot.
         self._single_grad_buffer = os.getenv("REFLOW_SINGLE_GRAD_BUFFER", "0") == "1"
+        self._grad_scratch = []
+        self._grad_scratch_slot = None
+        self._grad_scratch_used = 0
+        self._grad_scratch_batch = {}
+        self._grad_scratch_ipg_dtype = None
+        self._grad_scratch_inflight = {}
+        self._grad_scratch_free = set()
         # Which sub-groups stay on the device (offload_optimizer.ratio < 1) and which ones Ready and Persist cover;
         # _create_fp32_partitions sets both once the parent has assigned the devices. The parent constructor
         # builds the torch Adam of the device sub-groups for a DeepSpeedCPUAdam by exact type only, so it sees a
@@ -508,6 +513,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 if buffer is not None and buffer.device.type == 'cpu':
                     get_accelerator().unpin_memory(buffer)
         self._cpu_grad_double_buffers = []
+        for buffer in self._grad_scratch:
+            get_accelerator().unpin_memory(buffer)
+        self._grad_scratch.clear()
+        self._grad_scratch_free.clear()
         super()._unpin_offload_buffers()
 
     # ------------------------------------------------------------------ #
@@ -714,20 +723,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
     # optimizer state init (double-buffered CPU grad buffers)
     # ------------------------------------------------------------------ #
     def _resolve_single_grad_buffer_eligibility(self):
-        """When REFLOW_SINGLE_GRAD_BUFFER=1 is set, keep the single-slot optimization only on runs it can
-        serve correctly; otherwise fall back to the default double-buffer path (disable it) with a one-time
-        warning instead of failing. The single slot folds the FP16 param output into the CPU param source
-        (fp16_partitioned_groups_flat), so it is valid only with: CPU-offloaded params (fp16_flat is a
-        real CPU tensor the CPU kernel writes), no NVMe-swapped subgroup (those keep the 2-slot path), and
-        gradient_accumulation_steps == 1 (TODO: the accumulation path still needs the second slot as a
-        per-chunk scratch)."""
+        """Ready writes into the CPU parameter buffer when only one gradient slot is allocated."""
         reason = None
-        gradient_accumulation_steps = self.gradient_accumulation_steps
-        if callable(gradient_accumulation_steps):
-            gradient_accumulation_steps = gradient_accumulation_steps()
-        if gradient_accumulation_steps != 1:
-            reason = f"gradient_accumulation_steps={gradient_accumulation_steps} != 1 (TODO: not supported yet)"
-        elif not self.offload_param:
+        if not self.offload_param:
             reason = "offload_param is not enabled (the FP16 param source is on GPU, not a CPU flat buffer)"
         else:
             for sub_group_id in range(len(self.fp16_groups)):
@@ -883,6 +881,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                                                                                param_ids, current_stream, is_boundary,
                                                                                batched_norms, enqueues, copy_scope)
         finally:
+            if self._grad_scratch_batch:
+                self._submit_grad_scratch()
             # One job of the enqueue thread takes the bucket's ranges, in order.
             self._bucketwise_schedule_enqueue_ranges(enqueues)
         if batched_norms:
@@ -929,9 +929,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         stage_checkpoints = self.clip_grad <= 0. and not self.dynamic_loss_scale and not self.offload_param
         subgroup_to_device = self.subgroup_to_device
         ready_sub_groups = self._reflow_ready_set
+        scratch_capacity = None
 
         for param, grad_partition, param_id in zip(params_to_release, grad_partitions, param_ids):
             copy_event = None
+            scratch_dst = None
+            persist = None
 
             valid_numel = self._reflow_valid_grad_numel.get(param_id)
             if valid_numel is None:
@@ -999,24 +1002,30 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             grad_numel = grad_buffer.numel()
 
             if not first_grad:
-                # Both slices must remain unchanged until the previous worker consumes them.
-                self._wait_for_accum_gradient(param_id)
+                if param_id in self._grad_scratch_batch:
+                    self._submit_grad_scratch()
+                # Intermediate scratch additions already run in order on the single worker.
+                if is_boundary or not (self._single_grad_buffer and self._bucketwise_single_worker):
+                    self._wait_for_accum_gradient(param_id)
 
             if first_grad:
-                if self._single_grad_buffer:
-                    # Slot 0 is also what the previous step's state commit reads, so wait for that commit before
-                    # overwriting it. Usually a no-op: the commit finishes during the forward.
-                    self._reflow_mark_persist_demand()
-                    self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
                 pending_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=True)
                 pending_slice = pending_buffer.narrow(0, dest_offset, grad_numel)
-
-                with copy_scope():
-                    pending_slice.copy_(converted_grad.view(pending_slice.shape), non_blocking=True)
-                    if enqueue_ready or reads_ipg:
-                        copy_event = self._new_copy_event(copy_grad_stream)
-                        if reads_ipg:
-                            self._ipg_read_events[comm_dtype] = copy_event
+                persist = self._persist_grad_dependency(sub_group_id, dest_offset,
+                                                        grad_numel) if self._single_grad_buffer else None
+                if persist is not None and not is_boundary:
+                    scratch_dst = pending_slice
+                else:
+                    if persist is not None:
+                        # Boundary Ready still receives its usual DMA event for the completed gradient.
+                        self._reflow_mark_persist_demand()
+                        self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
+                    with copy_scope():
+                        pending_slice.copy_(converted_grad.view(pending_slice.shape), non_blocking=True)
+                        if enqueue_ready or reads_ipg:
+                            copy_event = self._new_copy_event(copy_grad_stream)
+                            if reads_ipg:
+                                self._ipg_read_events[comm_dtype] = copy_event
                 # No gradient accumulation: this micro-step is also the boundary, so use the GPU
                 # grad tensor directly for the norm/enqueue below.
                 if is_boundary:
@@ -1077,6 +1086,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                         accum_gpu.record_stream(current_stream)
                     grad_buffer = accum_gpu
                     grad_numel = grad_buffer.numel()
+                elif self._single_grad_buffer:
+                    pending_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=True)
+                    scratch_dst = pending_buffer.narrow(0, dest_offset, grad_numel)
                 else:
                     # The active slot written below as accumulation scratch still holds the previous step's grads,
                     # which that step's async state commit reads. Wait for that commit first; it is usually done
@@ -1107,6 +1119,15 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                         ReflowCPUAdam.bf16_accumulate(dst_slice.view(-1), src_slice.view(-1))
                         grad_buffer = dst_slice
                     grad_numel = grad_buffer.numel()
+
+            if scratch_dst is not None:
+                if scratch_capacity is None:
+                    # Most buckets fit in one rank-local chunk. Oversized parameters bypass the reduction
+                    # bucket and are staged in chunks so they cannot size the entire scratch pool.
+                    scratch_capacity = min(sum(part.numel() for part in grad_partitions),
+                                           self._ipg_bucket_capacity(bucket))
+                self._queue_grad_scratch(param_id, scratch_dst, converted_grad, copy_scope,
+                                         comm_dtype if reads_ipg else None, scratch_capacity, persist)
 
             if is_boundary:
                 self._pending_grad_ready = True
@@ -1246,6 +1267,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             hyperparams = {key: value for key, value in group.items() if key != 'params'}
             grad = self._cpu_grad_double_buffers[sub_group_id][self._active_grad_buffer_idx]
             commits.append((sub_group_id, group_id, {group_id: hyperparams}, grad, ranges))
+            if self._single_grad_buffer:
+                self._persist_grad_reads[sub_group_id] = (ranges, 0)
         if not commits:
             return
 
@@ -1314,6 +1337,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                                                        combined_scale=combined_scale,
                                                        element_range=(offset, slice_numel),
                                                        group_hyperparams=hyperparams)
+                    if self._single_grad_buffer:
+                        # The CPU kernel has finished reading this slice, even if later slices still need the slot.
+                        self._persist_grad_reads[sub_group_id] = (ranges, offset + slice_numel)
                     persisted += slice_numel
             self.optimizer.memory_fence()
         finally:
@@ -1615,6 +1641,24 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         if self._bucketwise_worker_error is None:
             self._bucketwise_worker_error = error
 
+    def _persist_grad_dependency(self, sub_group_id, offset, count):
+        read = self._persist_grad_reads.get(sub_group_id)
+        if read is None:
+            return None
+        ranges, consumed = read
+        end = offset + count
+        start = max(offset, consumed)
+        if start >= end:
+            return None
+        index = bisect_right(ranges, (start, ))
+        if index:
+            last_offset, last_size = ranges[index - 1]
+            if last_offset + last_size > start:
+                return self._pending_state_updates_by_subgroup.get(sub_group_id)
+        if index < len(ranges) and ranges[index][0] < end:
+            return self._pending_state_updates_by_subgroup.get(sub_group_id)
+        return None
+
     def _wait_for_pending_state_updates(self, sub_group_id=None):
         """Wait for pending state-update workers (one subgroup, or all if sub_group_id is None)."""
         if sub_group_id is not None:
@@ -1629,6 +1673,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 self._record_state_update_error(e)
             finally:
                 self._pending_state_updates_by_subgroup.pop(sub_group_id, None)
+                self._persist_grad_reads.pop(sub_group_id, None)
         else:
             future = getattr(self, '_last_state_update_future', None)
             if future is None:
@@ -1643,9 +1688,110 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 self._record_state_update_error(e)
             finally:
                 self._last_state_update_future = None
+                self._pending_state_updates_by_subgroup.clear()
+                self._persist_grad_reads.clear()
+
+    def _acquire_grad_scratch(self, capacity, dtype):
+        free = self._grad_scratch_free
+        if not free:
+            for slot, (future, _, _) in self._grad_scratch_inflight.items():
+                if not future.done():
+                    # The FIFO worker cannot finish a later chunk ahead of this one.
+                    if self._bucketwise_single_worker:
+                        break
+                    continue
+                try:
+                    future.result()
+                except Exception:
+                    # The drain reports the failure and fences any unfinished D2H before reuse.
+                    continue
+                del self._grad_scratch_inflight[slot]
+                free.add(slot)
+                break
+        if not free:
+            self._grad_scratch.append(get_accelerator().pin_empty(capacity, dtype=dtype))
+            return len(self._grad_scratch) - 1
+        for slot in free:
+            if self._grad_scratch[slot].numel() >= capacity:
+                free.remove(slot)
+                return slot
+        slot = next(iter(free))
+        buffer = self._grad_scratch[slot]
+        self._grad_scratch[slot] = get_accelerator().pin_empty(capacity, dtype=dtype)
+        free.remove(slot)
+        get_accelerator().unpin_memory(buffer)
+        return slot
+
+    def _queue_grad_scratch(self, param_id, dst, grad, copy_scope, ipg_dtype, capacity, persist):
+        """Pack the bucket's D2H copies into reusable pinned chunks."""
+        src = grad.view(-1)
+        offset = 0
+        while offset < dst.numel():
+            used = self._grad_scratch_used
+            if not used:
+                self._grad_scratch_slot = self._acquire_grad_scratch(capacity, grad.dtype)
+            count = min(dst.numel() - offset, capacity - used)
+            scratch = self._grad_scratch[self._grad_scratch_slot].narrow(0, used, count)
+            with copy_scope():
+                scratch.copy_(src.narrow(0, offset, count), non_blocking=True)
+            self._grad_scratch_batch[param_id] = (dst.narrow(0, offset, count), scratch, persist)
+            if ipg_dtype is not None:
+                self._grad_scratch_ipg_dtype = ipg_dtype
+            self._grad_scratch_used += count
+            offset += count
+            if self._grad_scratch_used == capacity:
+                self._submit_grad_scratch()
+
+    def _submit_grad_scratch(self):
+        batch = self._grad_scratch_batch
+        event = self._new_copy_event(self.copy_grad_stream)
+        if self._grad_scratch_ipg_dtype is not None:
+            self._ipg_read_events[self._grad_scratch_ipg_dtype] = event
+
+        def materialize():
+            event.synchronize()
+            if not self._bucketwise_single_worker:
+                for dependency in {persist for _, _, persist in batch.values() if persist is not None}:
+                    dependency.result()
+            for dst, src, persist in batch.values():
+                if persist is not None:
+                    dst.copy_(src)
+                else:
+                    ReflowCPUAdam.bf16_accumulate(dst, src)
+
+        try:
+            future = self._bucketwise_update_submit(materialize)
+        except Exception as error:
+            future = Future()
+            future.set_exception(error)
+        self._grad_scratch_inflight[self._grad_scratch_slot] = (future, event, batch.keys())
+        self._grad_scratch_slot = None
+        self._grad_scratch_used = 0
+        self._grad_scratch_batch = {}
+        self._grad_scratch_ipg_dtype = None
+
+    def _wait_for_grad_scratch(self, slot):
+        pending = self._grad_scratch_inflight.get(slot)
+        if pending is None:
+            return
+        future, event, _ = pending
+        if not future.done():
+            self._reflow_mark_persist_demand()
+        try:
+            future.result()
+        except Exception as error:
+            # Submission or a dependency can fail before the worker reaches its DMA wait.
+            self._reflow_mark_persist_demand()
+            event.synchronize()
+            self._record_bucketwise_worker_error(error)
+        del self._grad_scratch_inflight[slot]
+        self._grad_scratch_free.add(slot)
 
     def _wait_for_accum_gradient(self, param_id=None):
         """Wait until the requested gradient buffers are no longer used by accumulation workers."""
+        for slot, pending in tuple(self._grad_scratch_inflight.items()):
+            if param_id is None or param_id in pending[2]:
+                self._wait_for_grad_scratch(slot)
         if param_id is None:
             futures = list(self._bucketwise_accumulation_futures.values())
             self._bucketwise_accumulation_futures.clear()
@@ -1695,8 +1841,6 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             has_boundary_norm = (param_id in self.norm_for_param_grads
                                  and param_id not in self._reflow_modified_gradient_ids)
             if param_id not in self._reflow_window_grad_ids:
-                if self._single_grad_buffer:
-                    self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
                 grad_buffer.zero_()
                 self.norm_for_param_grads[param_id] = 0.0
             elif not has_boundary_norm:
@@ -2748,9 +2892,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._bucketwise_wait_inflight_updates()
         self.copy_grad_stream.synchronize()
         if self._single_grad_buffer:
-            self._reflow_mark_persist_demand()
-            for group in {self.grad_position[param_id][0] for param_id in param_ids}:
-                self._wait_for_pending_state_updates(sub_group_id=group)
+            for param_id in param_ids:
+                group, offset, count = self.grad_position[param_id]
+                if self._persist_grad_dependency(group, offset, count) is not None:
+                    self._reflow_mark_persist_demand()
+                    self._wait_for_pending_state_updates(sub_group_id=group)
 
     def _write_gradient_partition(self, param_id, gradient, rounded):
         # Compute the norm from the rounded values that Ready and Persist will actually read.
