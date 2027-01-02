@@ -60,9 +60,9 @@ class ReflowConfig(DeepSpeedConfigModel):
     ``step()``. The rest commit during backward in the pass that generates their low-precision weights,
     which moves 28 instead of 16 + 26 bytes per element (Adam only). With ``offload_optimizer.ratio`` below
     1 the sub-groups kept on the device are stepped by torch Adam inside ``step()`` and are not counted.
-    ``"gap"``, the default, estimates the work that fits before the next optimizer submission or entry
-    to ``step()``. A late commit leaves 5% headroom in the next estimate. The budget recovers gradually
-    as capacity grows.
+    ``"gap"``, the default, estimates how much work fits before the next optimizer task, gradient-slot
+    reuse, or entry to ``step()``. The budget accounts for mandatory Persist work, leaves 5% headroom
+    after a missed deadline, and recovers gradually as capacity grows.
     ``"search"`` measures the iteration time of the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
     keeps the fastest for 100 steps, then re-measures its neighbours. When gradient clipping is on or the
     loss scale is dynamic, an unset ``persist_ratio`` keeps ``1.0``: a clipped or rescaled step would move
@@ -74,9 +74,8 @@ class ReflowConfig(DeepSpeedConfigModel):
     """The share Persist keeps on a step whose final gradient scale differs from the preview (gradient
     clipping or a loss-scale change). Such a step reruns every range inside ``step()``, with no backward
     left to overlap, so a smaller share than ``persist_ratio`` commits more of the state in that pass.
-    ``"gap"`` tracks a separate budget for the final pass. The first optimizer submission closes
-    the window even when clipping later discards that preview. With no submission during backward,
-    the window ends at entry to ``step()``. ``"search"`` searches this share separately on clipped steps.
+    ``"gap"`` tracks a separate budget for the final pass. An optimizer task can close the window
+    even when clipping later discards its preview. ``"search"`` searches this share separately on clipped steps.
     ``None`` uses the mode or value of ``persist_ratio``."""
 
     ready_preview: Literal["always", "adaptive"] = "always"

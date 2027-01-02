@@ -547,12 +547,13 @@ def clip_range_to_valid_partition(valid_partition_element_count, dest_offset, nu
     return (int(dest_offset), int(clipped_num_elements))
 
 
-def persist_gap_budget(previous, capacity, missed_deadline):
+def persist_gap_budget(previous, capacity, missed_deadline, mandatory=0):
     """Limit Persist to the measured capacity in elements, recovering gradually after a short window."""
     if missed_deadline:
         # Leave room for timing jitter. An older, larger commit may still be in flight
         # because each plan first takes effect in the following backward.
         capacity *= 0.95
+    capacity = max(0., capacity - mandatory)
     if previous is None or capacity <= previous:
         return capacity
     return 0.5 * (previous + capacity)

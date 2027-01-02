@@ -109,12 +109,15 @@ rounding; the second moment of a first step (no earlier moment to dominate) carr
 relative error, about 3e-8 times the square of the scale ratio; with low-precision optimizer state the
 inversion inherits that state's rounding instead.
 
-`"gap"` leaves all updates to Persist until it has a measurement. It estimates how many elements fit
-between the commit's start and the first optimizer task submission, using the latest measured
-throughput. If backward submits no work, the window ends at entry to `step()`, before waiting
-for Persist. The budget falls immediately when capacity drops. A missed deadline leaves 5% of
-the measured capacity unused. When capacity grows, the budget moves halfway toward it at each
-observation. A plan affects the next backward, so a commit already scheduled can still run late.
+`"gap"` leaves all updates to Persist until it has a measurement. Each rank estimates how many
+elements fit between its commit's start and its first optimizer task or gradient-slot reuse that
+needs Persist to finish. If neither occurs during backward, the window ends at entry to `step()`.
+Work that must run on Persist takes priority over work that can be fused into Ready. A missed
+deadline leaves 5% of the measured capacity unused. The budget falls immediately when capacity
+drops and moves halfway toward a higher estimate on each observation, even after an empty commit.
+Subgroups containing tensor-parallel replicas keep the two-pass update so replicas use the same
+arithmetic with different rank-local budgets.
+
 `"search"` measures instead of estimating: it runs the shares 1.0, 0.5, 0.25 and 0.0 for two steps each,
 keeps the fastest iteration time for 100 steps and then re-measures that share's neighbours, so a
 machine where Persist slows the launch-bound main thread settles on a smaller share by itself. When
@@ -376,9 +379,9 @@ accumulation, params on GPU, NVMe offload) logs a warning and falls back to the 
   pass. Their boundary norms are already available from backward.
   With clipping disabled and a fixed loss scale, Ready can compute checkpointed ranges during
   backward when optimizer state is resident and parameters are on the GPU. It writes the existing
-  CPU output slot. After recomputation and the overflow check, `step()` copies accepted weights
-  to the GPU as their Ready jobs finish. A weight used by multiple checkpoint segments in the
-  same micro-step runs Ready once its contributions have accumulated.
+  CPU output slot. After recomputation and the overflow check, `step()` schedules optimizer state
+  updates and copies accepted weights to the GPU as their Ready jobs finish. A weight used by
+  multiple checkpoint segments in the same micro-step runs Ready once its contributions have accumulated.
   DeepSpeed defaults `gradient_clipping` to `1.0`; set `"gradient_clipping": 0.0` when clipping is not
   wanted. On OPT-350m with one RTX 5080, `step` took ~58 ms unclipped vs ~139 ms with every step clipped.
 

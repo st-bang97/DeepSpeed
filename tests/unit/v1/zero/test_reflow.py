@@ -61,7 +61,10 @@ def test_reflow_block_configures_the_optimizer():
     assert config.zero_config.reflow.h2d_chunk_size_mib == 16
     assert config.zero_config.reflow.bucketwise_worker_affinity == "thread"
     assert config.zero_config.reflow.pin_main_thread is True
-    assert DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow.state_update_cores is None
+    default = DeepSpeedConfig(minimal_reflow_config()).zero_config.reflow
+    assert default.state_update_cores is None and default.state_update_backward_cores is None
+    assert default.num_threads is None and default.bucketwise_cores_per_worker is None
+    assert default.bucketwise_worker_affinity == "thread" and default.persist_ratio == "gap"
     assert DeepSpeedConfig(minimal_reflow_config({"state_update_cores":
                                                   None})).zero_config.reflow.state_update_cores is None
 
@@ -565,12 +568,12 @@ class TestReflowGradClipMatchesZeroOffload(DistributedTest):
         assert_same_training(expected, actual)
 
 
-@pytest.mark.parametrize("gas", [1, 2])
+@pytest.mark.parametrize("gas, adaptive_fused", [(1, False), (2, False), (1, True)])
 @needs_gpu_accelerator
 class TestReflowAutoTPClipping(DistributedTest):
     world_size = 2
 
-    def test_replicated_kv_matches_unsharded_training(self, gas):
+    def test_replicated_kv_matches_unsharded_training(self, gas, adaptive_fused):
         # Counting each TP rank's K/V gradients would overclip the update.
         skip_if_reflow_training_unsupported()
         from deepspeed.module_inject.layers import set_autotp_mode
@@ -611,17 +614,27 @@ class TestReflowAutoTPClipping(DistributedTest):
         torch.nn.utils.clip_grad_norm_(reference_params, clip)
         torch.optim.AdamW(reference_params, **optimizer_params).step()
 
+        baseline_kv = []
         for reflow in (False, True):
             config = get_offload_clip_config(reflow, clip)
             config["bf16"]["enabled"] = False
             config["gradient_accumulation_steps"] = gas
             config["optimizer"]["params"] = optimizer_params.copy()
             config["tensor_parallel"] = {"autotp_size": 2}
+            if adaptive_fused:
+                config["zero_optimization"]["reduce_bucket_size"] = 128
+                if reflow:
+                    config["zero_optimization"]["reflow"] = {"persist_ratio": "gap", "persist_ratio_clipped": "gap"}
 
             engine, optimizer, _, _ = deepspeed.initialize(model=build_model(), config=config)
             try:
                 assert engine.autotp_size() == 2
                 assert isinstance(optimizer, ReflowOptimizer_Stage3) == reflow
+                if reflow and adaptive_fused:
+                    # Simulate an ample gap on rank 0 and no gap on rank 1 before the clipped backward.
+                    budget = 10**6 if dist.get_rank() == 0 else 0
+                    optimizer._reflow_persist_budgets = {False: budget, True: budget}
+                    optimizer._reflow_plan_fused_window()
                 for tokens in batches:
                     loss = engine(input_ids=tokens, labels=tokens).loss * 100
                     engine.backward(loss)
@@ -631,6 +644,19 @@ class TestReflowAutoTPClipping(DistributedTest):
                 for param, expected in zip((qkv.weight, qkv.bias), reference_params):
                     updated = safe_get_full_fp32_param(param)[-kv_rows:]
                     torch.testing.assert_close(updated, expected.detach()[-kv_rows:], rtol=1e-4, atol=1e-5)
+                    if adaptive_fused:
+                        states = [updated] + [
+                            safe_get_full_optimizer_state(param, name)[-kv_rows:] for name in FUSED_STATE_KEYS
+                        ]
+                        # This mixed-GPU setup can round K/V gradients slightly differently across ranks even
+                        # in ZeRO-Offload. Check each replica against its own two-pass baseline.
+                        if reflow:
+                            for got, want in zip(states, baseline_kv.pop(0)):
+                                torch.testing.assert_close(got, want, rtol=0, atol=0)
+                        else:
+                            baseline_kv.append([value.clone() for value in states])
+                if reflow and adaptive_fused:
+                    assert all(int(state["step"]) == 1 for state in optimizer.optimizer.state.values())
             finally:
                 engine.destroy()
                 set_autotp_mode(training=False)
@@ -2786,6 +2812,65 @@ class TestReflowAccumulationBufferReuseDistributed(TestReflowAccumulationBufferR
     world_size = 2
 
 
+@pytest.mark.parametrize("gas", [1, 3])
+@needs_gpu_accelerator
+class TestReflowPersistReuseDeadline(DistributedTest):
+    world_size = 1
+
+    def test_deadline_precedes_blocking_gradient_slot_reuse(self, gas, monkeypatch):
+        skip_if_reflow_training_unsupported()
+        if not hasattr(os, "sched_getaffinity"):
+            pytest.skip("requires Linux CPU affinity")
+        config = get_state_read_config(reflow=True, gradient_accumulation_steps=gas, warmup_lr=False)
+        if gas == 1:
+            monkeypatch.setenv("REFLOW_SINGLE_GRAD_BUFFER", "1")
+            config["zero_optimization"]["offload_param"] = {"device": "cpu", "pin_memory": True}
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=2)
+        batches = make_batches(32, count=2 * gas)
+        engine, opt, _, _ = deepspeed.initialize(model=model, config=config)
+        release = threading.Event()
+        entered = threading.Event()
+        masks = {}
+        try:
+            assert opt._single_grad_buffer == (gas == 1)
+            native = opt.optimizer.ds_opt_adam
+            state_update = native.reflow_adam_update_state_halfgrad
+
+            def blocked_update(*args, **kwargs):
+                masks.setdefault(opt._state_commit_overlaps_forward, os.sched_getaffinity(0))
+                entered.set()
+                assert release.wait(timeout=10)
+                return state_update(*args, **kwargs)
+
+            monkeypatch.setattr("deepspeed.runtime.reflow.reflow_stage3._STATE_COMMIT_SLICE_ELEMS", 512)
+            monkeypatch.setattr(native, "reflow_adam_update_state_halfgrad", blocked_update)
+            for inputs, labels in batches[:gas]:
+                engine.backward(engine(inputs, labels))
+                engine.step()
+
+            assert entered.wait(timeout=10)
+            future = opt._last_state_update_future
+            result = future.result
+            deadlines = []
+
+            def join(*args, **kwargs):
+                deadlines.append(opt._reflow_window_first_task_at)
+                release.set()
+                return result(*args, **kwargs)
+
+            monkeypatch.setattr(future, "result", join)
+            for inputs, labels in batches[gas:]:
+                engine.backward(engine(inputs, labels))
+                engine.step()
+            assert deadlines and deadlines[0] is not None
+            assert masks == {True: opt._worker_cpu_affinity_mask, False: opt._worker_cpu_affinity_mask}
+            assert all(int(state["step"]) == 2 for state in opt.optimizer.state.values())
+        finally:
+            release.set()
+            engine.destroy()
+
+
 @needs_gpu_accelerator
 class TestReflowReductionBucketReuse(DistributedTest):
     world_size = [1, 2]
@@ -3125,6 +3210,10 @@ class TestReflowReentrantGradients(DistributedTest):
             snapshots = []
             try:
                 for step in range(3):
+                    if reflow and step:
+                        # A short overlap window must still allow a reversible checkpoint preview.
+                        opt._reflow_persist_budgets[False] = 0
+                        opt._reflow_plan_fused_window()
                     inputs = torch.randn(2, 16, dtype=dtype, device=engine.device, requires_grad=True)
                     loss = engine(inputs)
                     if step == 1 and dist.get_rank() == 0:
@@ -3772,7 +3861,10 @@ def test_persist_budget_cuts_an_overrun_before_recovering():
     recovered = reflow_utils.persist_gap_budget(reduced, 900, missed_deadline=False)
     assert reduced < recovered < 900
     assert reflow_utils.persist_gap_budget(recovered, 0, missed_deadline=True) == 0
-    assert reflow_utils.persist_gap_budget(0, 300, missed_deadline=False) > 0
+    assert reflow_utils.persist_gap_budget(0, 300, missed_deadline=False) == 150
+    assert reflow_utils.persist_gap_budget(900, 300, missed_deadline=True, mandatory=200) == 85
+    assert reflow_utils.persist_gap_budget(85, 200, missed_deadline=False, mandatory=200) == 0
+    assert reflow_utils.persist_gap_budget(0, 300, missed_deadline=False, mandatory=200) == 50
 
 
 def get_fused_commit_config(reflow,
@@ -4032,7 +4124,7 @@ class TestReflowFusedCommitClippedSearch(DistributedTest):
 
 @needs_gpu_accelerator
 class TestReflowFusedCommitGapBudget(DistributedTest):
-    world_size = 1
+    world_size = [1, 2]
 
     def test_budget_follows_the_measured_gap(self):
         skip_if_reflow_training_unsupported()
@@ -4064,6 +4156,42 @@ class TestReflowFusedCommitGapBudget(DistributedTest):
         optimizer = actual["optimizer"]
         assert optimizer._reflow_persist_budgets[True] == captured["budget"]
         assert 0 <= optimizer._reflow_persist_budgets[False] <= sum(optimizer._reflow_fusable_counts)
+        assert_collected_equal(expected, actual)
+
+    def test_rank_local_budgets_recover_from_an_empty_commit(self):
+        skip_if_reflow_training_unsupported()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim=32, nlayers=2)
+        batches = make_batches(32, count=4)
+        rank = dist.get_rank()
+
+        def set_deadline(engine, step):
+            opt = engine.optimizer
+            if step in (1, 2):
+                _, future, _ = opt._reflow_last_commit
+                started, elapsed, _ = future.result()
+                opt._reflow_window_first_task_at = started + elapsed * (0.5 if rank else 0)
+            if step == 2:
+                assert (opt._reflow_persist_budgets[False] > 0) == bool(rank)
+            if step == 3 and rank == 0:
+                _, future, started = opt._reflow_last_commit
+                assert future is None and opt._last_state_update_future is None
+                assert opt._reflow_persist_budgets[False] == 0
+                opt._reflow_window_first_task_at = started + 256 / opt._reflow_persist_rate
+
+        expected = train_and_collect(copy.deepcopy(model),
+                                     get_fused_commit_config(False, "gap"),
+                                     batches,
+                                     state_keys=FUSED_STATE_KEYS)
+        actual = train_and_collect(model,
+                                   get_fused_commit_config(True, "gap"),
+                                   batches,
+                                   before_step=set_deadline,
+                                   state_keys=FUSED_STATE_KEYS)
+        opt = actual["optimizer"]
+        if rank == 0:
+            assert opt._reflow_persist_budgets[False] == pytest.approx(128, abs=0.1)
+        assert all(int(state["step"]) == len(batches) for state in opt.optimizer.state.values())
         assert_collected_equal(expected, actual)
 
     def test_clipped_and_unclipped_steps_keep_separate_budgets(self):
@@ -4230,7 +4358,7 @@ class TestReflowFusedCommitSkippedStep(DistributedTest):
         if precision == "fp16" and not get_accelerator().is_fp16_supported():
             pytest.skip("the accelerator does not support FP16")
         torch.manual_seed(1234)
-        config = get_fused_commit_config(True, 0.0, precision)
+        config = get_fused_commit_config(True, "gap", precision)
         # Ready during backward, so the skipped step finds committed state to undo.
         config["zero_optimization"]["reduce_bucket_size"] = 128
         dtype = torch.float16 if precision == "fp16" else torch.bfloat16
@@ -4248,14 +4376,23 @@ class TestReflowFusedCommitSkippedStep(DistributedTest):
             before = snapshot()
             before_steps = [int(state["step"]) for state in optimizer.optimizer.state.values()]
             skipped_steps = engine.skipped_steps
+            # Force a fused preview while retaining the previous successful Persist measurement.
+            optimizer._reflow_persist_budgets[True] = 0
+            optimizer._reflow_plan_fused_window()
+            _, future, _ = optimizer._reflow_last_commit
+            started, elapsed, _ = future.result()
             engine.backward(engine(*batches[1]))
             assert optimizer._reflow_fused_jobs, "backward must have committed state"
             # An invalid gradient written through the local gradient API first undoes that parameter's
             # commit; the overflow it causes undoes every other one.
             edited = params[0]
             safe_set_local_grad(edited, torch.full((edited.partition_numel(), ), float("nan"), device=engine.device))
+            optimizer._reflow_window_first_task_at = started + 2 * elapsed
             engine.step()
             assert engine.skipped_steps == skipped_steps + 1
+            assert optimizer._reflow_last_commit is None
+            assert optimizer._reflow_window_first_task_at is None
+            assert all(start is None for start in optimizer._reflow_fused_from)
             assert [int(state["step"]) for state in optimizer.optimizer.state.values()] == before_steps
             assert not optimizer._reflow_fused_jobs
             for want_group, got_group in zip(before, snapshot()):

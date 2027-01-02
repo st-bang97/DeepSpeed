@@ -122,7 +122,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._copy_event_factory = None
         self._reflow_window_first_task_at = None
         self._reflow_plan_logged = False
-        # (start, elapsed, persisted elements) of the last completed state commit.
+        # The previous asynchronous gap sample and the outcome of the step that submitted it.
         self._reflow_last_commit = None
         # Prototype, not fully implemented; the double grad buffer is the default. With offload_param='cpu' one
         # grad slot only duplicates fp16_partitioned_groups_flat, so this writes the FP16 params there and saves
@@ -308,29 +308,39 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if dist.get_rank() == 0:
                 logger.warning(f"Failed to configure bucketwise worker cores, using default: {e}")
 
+        self._bucketwise_single_worker = max_bucketwise_workers == 1
         initializer = None
         if self._reflow_config.bucketwise_worker_affinity == "thread":
-            masks = iter(self._bucketwise_worker_cpu_affinity_masks)
-            initializer_lock = threading.Lock()
+            if self._bucketwise_single_worker:
+                worker_mask = self._bucketwise_worker_cpu_affinity_masks[0]
 
-            def initializer():
-                with initializer_lock:
-                    mask = next(masks)
-                self._pin_current_thread(mask)
+                def initializer():
+                    self._pin_current_thread(worker_mask)
+            else:
+                masks = iter(self._bucketwise_worker_cpu_affinity_masks)
+                initializer_lock = threading.Lock()
 
+                def initializer():
+                    with initializer_lock:
+                        mask = next(masks)
+                    self._pin_current_thread(mask)
+
+        self._state_commit_fixed_affinity = (
+            self._bucketwise_single_worker and initializer is not None
+            and self._bucketwise_worker_cpu_affinity_masks[0] == self._state_update_cpu_affinity_mask
+            and self._state_update_cpu_affinity_mask == self._state_backward_cpu_affinity_mask)
         self._bucketwise_update_executor = ThreadPoolExecutor(max_workers=max_bucketwise_workers,
                                                               thread_name_prefix="reflow_optimizer",
                                                               initializer=initializer)
+        executor = self._bucketwise_update_executor
 
         def _submit_bucketwise_task(fn, *args, **kwargs):
-            if self._reflow_window_first_task_at is None:
-                # The first pool task after a commit marks when Persist has to be out of the way.
-                self._reflow_window_first_task_at = time.perf_counter()
-            commit = self._last_state_update_future
+            # A single worker finishes earlier Persist jobs in FIFO order.
+            commit = None if self._bucketwise_single_worker else self._last_state_update_future
             if commit is not None and commit.done():
                 commit = None
             if initializer is not None and commit is None:
-                return self._bucketwise_update_executor.submit(fn, *args, **kwargs)
+                return executor.submit(fn, *args, **kwargs)
 
             mask = None
             if initializer is None:
@@ -353,31 +363,40 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                         commit.result()
                 return fn(*args, **kwargs)
 
-            return self._bucketwise_update_executor.submit(run)
+            return executor.submit(run)
+
+        fixed_fifo = self._bucketwise_single_worker and initializer is not None
+
+        def submit(fn, *args, **kwargs):
+            self._reflow_mark_persist_demand()
+            submit_task = executor.submit if fixed_fifo else _submit_bucketwise_task
+            return submit_task(fn, *args, **kwargs)
 
         self._ready_batches = {}
-        self._bucketwise_update_submit = _submit_bucketwise_task
+        self._bucketwise_update_submit = submit
         if max_bucketwise_workers == 1 and len(self._bucketwise_worker_cpu_affinity_masks[0]) > 1 and \
                 self._reflow_config.num_threads != 1:
             submit_lock = threading.Lock()
             tail = None
 
-            def submit(fn, *args, **kwargs):
+            def submit_batch(fn, *args, **kwargs):
                 nonlocal tail
+                self._reflow_mark_persist_demand()
+                submit_task = executor.submit if fixed_fifo else _submit_bucketwise_task
                 with submit_lock:
                     if fn == self._bucketwise_chunk_update_worker and self._can_batch_ready(args[0]):
                         item = args[0]
                         if tail is not None and not tail.future.done() and tail.append(item):
                             return tail.future
                         tail = ReadyBatch(self, item)
-                        tail.future = _submit_bucketwise_task(tail.run)
+                        tail.future = submit_task(tail.run)
                         self._ready_batches[tail.future] = tail
                         return tail.future
                     # Never take work from beyond an accumulation, Persist, or staged Ready.
                     tail = None
-                    return _submit_bucketwise_task(fn, *args, **kwargs)
+                    return submit_task(fn, *args, **kwargs)
 
-            self._bucketwise_update_submit = submit
+            self._bucketwise_update_submit = submit_batch
         self._bucketwise_inflight_futures = []
         # Backward and step own this registry; executor workers never access it.
         self._bucketwise_accumulation_futures = {}
@@ -987,6 +1006,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 if self._single_grad_buffer:
                     # Slot 0 is also what the previous step's state commit reads, so wait for that commit before
                     # overwriting it. Usually a no-op: the commit finishes during the forward.
+                    self._reflow_mark_persist_demand()
                     self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
                 pending_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=True)
                 pending_slice = pending_buffer.narrow(0, dest_offset, grad_numel)
@@ -1061,6 +1081,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     # The active slot written below as accumulation scratch still holds the previous step's grads,
                     # which that step's async state commit reads. Wait for that commit first; it is usually done
                     # by now, and the wait is a no-op once the future has been collected.
+                    self._reflow_mark_persist_demand()
                     self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
                     # CPU-side BF16 accumulation using AVX (avoid CPU->GPU->CPU round-trip).
                     active_buffer = self._get_cpu_grad_buffer(sub_group_id, pending=False)
@@ -1213,13 +1234,18 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # Per-subgroup completion still releases readers as soon as their master is ready.
         commits = []
         for sub_group_id in sub_group_ids:
+            log = self._reflow_commit_logs[sub_group_id]
+            committed = () if log is None else log.spans()
+            numel = self.fp32_partitioned_groups_flat[sub_group_id].numel()
+            ranges = reflow_utils.complement_ranges(numel, committed)
+            if not ranges:
+                # Ready's writers fence their stores, and step() joins them and checks failures before submission.
+                continue
             group_id = self.sub_group_to_group_id[sub_group_id]
             group = self.optimizer.param_groups[group_id]
             hyperparams = {key: value for key, value in group.items() if key != 'params'}
             grad = self._cpu_grad_double_buffers[sub_group_id][self._active_grad_buffer_idx]
-            log = self._reflow_commit_logs[sub_group_id]
-            committed = () if log is None else log.spans()
-            commits.append((sub_group_id, group_id, {group_id: hyperparams}, grad, committed))
+            commits.append((sub_group_id, group_id, {group_id: hyperparams}, grad, ranges))
         if not commits:
             return
 
@@ -1227,19 +1253,20 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         earlier = {entry[0]: Future() for entry in commits[:-1]}
 
         def commit_all():
-            original_cpus = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+            restore_affinity = not self._state_commit_fixed_affinity and hasattr(os, "sched_getaffinity")
+            original_cpus = os.sched_getaffinity(0) if restore_affinity else None
             started = time.perf_counter()
             persisted = 0
             try:
-                for sub_group_id, group_id, hyperparams, grad, committed in commits:
+                for sub_group_id, group_id, hyperparams, grad, ranges in commits:
                     persisted += self._commit_subgroup_state(sub_group_id, group_id, hyperparams, grad, combined_scale,
-                                                             committed)
+                                                             ranges)
                     if sub_group_id in earlier:
                         earlier[sub_group_id].set_result(None)
             finally:
-                self._pin_current_thread(original_cpus)
-            elapsed = time.perf_counter() - started
-            self._reflow_last_commit = (started, elapsed, persisted)
+                if restore_affinity:
+                    self._pin_current_thread(original_cpus)
+            return started, time.perf_counter() - started, persisted
 
         try:
             tail = self._bucketwise_update_executor.submit(commit_all)
@@ -1262,8 +1289,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             self._pending_state_updates_by_subgroup.update(earlier)
         self._pending_state_updates_by_subgroup[commits[-1][0]] = tail
         self._last_state_update_future = tail
+        return tail
 
-    def _commit_subgroup_state(self, sub_group_id, group_id, hyperparams, grad, combined_scale, committed=()):
+    def _commit_subgroup_state(self, sub_group_id, group_id, hyperparams, grad, combined_scale, ranges):
         group = self.optimizer.param_groups[group_id]
         original_params = group['params']
         param = self.fp32_partitioned_groups_flat[sub_group_id]
@@ -1272,16 +1300,15 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         try:
             buffers = [None] * len(self.optimizer.param_groups)
             buffers[group_id] = grad
-            numel = param.numel()
             applied_mask = None
-            # Elements a fused Ready committed during backward are done.
-            for start, count in reflow_utils.complement_ranges(numel, committed):
+            for start, count in ranges:
                 for offset in range(start, start + count, _STATE_COMMIT_SLICE_ELEMS):
-                    # The mask only changes when backward starts; skip the scheduler call otherwise.
-                    mask = self._state_commit_cpu_affinity_mask()
-                    if mask != applied_mask:
-                        self._pin_current_thread(mask)
-                        applied_mask = mask
+                    if not self._state_commit_fixed_affinity:
+                        # With explicit phase limits, backward can change the mask between slices.
+                        mask = self._state_commit_cpu_affinity_mask()
+                        if mask != applied_mask:
+                            self._pin_current_thread(mask)
+                            applied_mask = mask
                     slice_numel = min(_STATE_COMMIT_SLICE_ELEMS, start + count - offset)
                     self.optimizer.step_state_halfgrad(half_grad_buffers=buffers,
                                                        combined_scale=combined_scale,
@@ -1320,15 +1347,29 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_fused_from = [None] * num_groups
         self._reflow_fused_from_clipped = [None] * num_groups
         self._reflow_commit_logs = [None] * num_groups
-        # Which subgroups a fused Ready may commit is fixed by the partitioning: the Ready sub-groups whose
-        # parameters are resident (NVMe parameter partitions keep the two-pass update). The device sub-groups have
-        # no CPU state, so persist_ratio and the "gap" budget divide the CPU elements only.
-        self._reflow_fusable_counts = [
-            param.numel() if i in self._reflow_ready_set and self.fp16_partitioned_groups_flat[i] is not None else 0
-            for i, param in enumerate(self.fp32_partitioned_groups_flat)
-        ]
-        if self._reflow_fused_enabled:
-            self._reflow_plan_fused_window()
+        self._reflow_fusable_counts = [0] * num_groups
+        self._reflow_mandatory_persist = 0
+        if not self._reflow_fused_enabled:
+            return
+
+        has_tp = pg_utils.is_parallel(self.model_parallel_group)
+        for i in self._reflow_ready_sub_groups:
+            numel = self.fp32_partitioned_groups_flat[i].numel()
+            # Replicas must take the same arithmetic path even when rank-local budgets differ. Keep these
+            # subgroups on the two-pass path, which also avoids rescaling speculative updates to shared K/V.
+            replicated = has_tp and any(
+                not is_model_parallel_parameter(p) or get_tp_replicated_flat_range(p) is not None
+                for p in self.fp16_groups[i])
+            if self.fp16_partitioned_groups_flat[i] is None or replicated:
+                self._reflow_mandatory_persist += numel
+            else:
+                self._reflow_fusable_counts[i] = numel
+                # Ready skips entirely padded parameter partitions; Persist still updates those slots.
+                for param in self.fp16_groups[i]:
+                    partition_size = param.partition_numel()
+                    if partition_size * self._get_param_partition_rank(param) >= param.ds_numel:
+                        self._reflow_mandatory_persist += partition_size
+        self._reflow_plan_fused_window()
 
     def _reflow_plan_fused_window(self, clipped=False):
         """Plan backward before the window opens, or the final pass once its scale is known.
@@ -1459,25 +1500,31 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             search["current"] = candidates[search["probe"][0]]
         search["steps_on_current"] = 0
 
+    def _reflow_mark_persist_demand(self):
+        if self._reflow_last_commit is not None and self._reflow_window_first_task_at is None:
+            self._reflow_window_first_task_at = time.perf_counter()
+
     def _reflow_update_persist_gap(self):
-        # Estimate capacity before smoothing so a slow commit and the longer forward it
-        # overlaps contribute a single sample.
-        # Credit the previous commit before search consumes its clipping outcome.
-        # Even a preview later discarded by clipping needed the pool at submission.
-        clipped = self._reflow_last_step_clipped
-        commit, self._reflow_last_commit = self._reflow_last_commit, None
-        if commit is None or self._reflow_persist_ratios[clipped] != "gap":
+        sample, self._reflow_last_commit = self._reflow_last_commit, None
+        if sample is None:
             return
-        started, elapsed, persisted = commit
-        if persisted and elapsed > 0:
-            self._reflow_persist_rate = persisted / elapsed
+        clipped, future, started = sample
+        elapsed = 0.
+        if future is not None:
+            # step() has already joined this job and recorded any worker error.
+            if self._bucketwise_worker_error is not None:
+                return
+            started, elapsed, persisted = future.result()
+            if persisted and elapsed > 0:
+                self._reflow_persist_rate = persisted / elapsed
         if self._reflow_persist_rate is None:
             return
         available = max(0., self._reflow_window_first_task_at - started)
-        capacity = min(sum(self._reflow_fusable_counts), available * self._reflow_persist_rate)
+        mandatory = self._reflow_mandatory_persist
+        capacity = min(sum(self._reflow_fusable_counts) + mandatory, available * self._reflow_persist_rate)
         previous = self._reflow_persist_budgets[clipped]
-        missed = elapsed > available
-        self._reflow_persist_budgets[clipped] = reflow_utils.persist_gap_budget(previous, capacity, missed)
+        self._reflow_persist_budgets[clipped] = reflow_utils.persist_gap_budget(previous, capacity, elapsed
+                                                                                > available, mandatory)
 
     def _reflow_track_fused_job(self, work_item, rescale):
         """Give a work that commits state its window's commit log and remember the step it commits."""
@@ -1586,6 +1633,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             future = getattr(self, '_last_state_update_future', None)
             if future is None:
                 return
+            self._reflow_mark_persist_demand()
             try:
                 # One pool job owns every resident subgroup in this step.
                 future.result()
@@ -1875,8 +1923,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     return None
 
                 # Boundary ranges are enqueued after their accumulation completes; step() drains the rest before
-                # reruns. Make sure the previous state update for this subgroup finished.
-                self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
+                # reruns. With multiple workers only, the previous subgroup update may still be running.
+                if not self._bucketwise_single_worker:
+                    self._wait_for_pending_state_updates(sub_group_id=sub_group_id)
 
             fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
             # grad_buffer_index holds the grads (slot 0 in single-buffer mode).
@@ -2088,34 +2137,27 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 self._staged_ready_ranges.setdefault(sub_group_id, [])
             else:
                 self._published_ready_groups.add(sub_group_id)
+            fused_from = (self._reflow_fused_from_clipped if rescale else self._reflow_fused_from)[sub_group_id]
+            if stage_copy and use_pending_buffer:
+                # A checkpoint preview may be discarded or edited before publication. Keep the optimizer
+                # state intact until step(), since undoing a speculative fused update can round differently.
+                fused_from = None
             work_item = {
-                "stage_copy":
-                stage_copy,
-                "sub_group_id":
-                sub_group_id,
-                "ranges":
-                submit_ranges,
-                "range_events":
-                submit_events,
-                "grad_buffer_index":
-                grad_buffer_index,
-                "combined_scale":
-                combined_scale,
-                "last_copy_event":
-                last_copy_event,
-                "cancel_version":
-                self._bucketwise_cancel_version,
-                "target_step":
-                target_step,
+                "stage_copy": stage_copy,
+                "sub_group_id": sub_group_id,
+                "ranges": submit_ranges,
+                "range_events": submit_events,
+                "grad_buffer_index": grad_buffer_index,
+                "combined_scale": combined_scale,
+                "last_copy_event": last_copy_event,
+                "cancel_version": self._bucketwise_cancel_version,
+                "target_step": target_step,
                 **hyperparams,
-                "fused_from": (self._reflow_fused_from_clipped if rescale else self._reflow_fused_from)[sub_group_id],
-                "commit_log":
-                None,
+                "fused_from": fused_from,
+                "commit_log": None,
                 "committed": (),
-                "rescale_from":
-                None,
+                "rescale_from": None,
             }
-            fused_from = work_item["fused_from"]
             # A larger clipped Persist share cannot undo a preview commit. Its state
             # still needs rescaling even if the entire subgroup now falls below the boundary.
             has_preview = rescale and sub_group_id in self._reflow_fused_jobs
@@ -2443,10 +2485,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         """
             Not supporting closure.
         """
-        # When backward issued no pool work, step needs the pool now. Measuring after the
-        # join would count time blocked on Persist as extra time available to Persist.
-        if self._reflow_window_first_task_at is None:
-            self._reflow_window_first_task_at = time.perf_counter()
+        # When backward needed no optimizer work, step closes the gap before it joins the pool.
+        self._reflow_mark_persist_demand()
         self._wait_for_accum_gradient()
         self._wait_for_pending_state_updates()
         self._reflow_update_persist_gap()
@@ -2479,6 +2519,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # as well as its scale recoverable until the final Ready succeeds on every rank.
         scaler_state = vars(self.loss_scaler).copy() if self.dynamic_loss_scale and not self.overflow else None
         if self._loss_scale_update_and_overflow_cleanup():
+            self._reflow_window_first_task_at = None
+            if self._reflow_persist_ratios[False] == "gap":
+                self._reflow_plan_fused_window()
             if self.swap_optimizer:
                 self.optimizer_swapper.log_timers()
             return
@@ -2536,8 +2579,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._bucketwise_commit_group_steps()
         # The commits submitted below overlap the next forward until its backward starts.
         self._state_commit_overlaps_forward = True
-        self._submit_state_updates(reversed(self._reflow_ready_sub_groups), combined_scale)
-        # The next window's first pool task closes the gap this commit can use.
+        future = self._submit_state_updates(reversed(self._reflow_ready_sub_groups), combined_scale)
+        # Keep the sample tied to this asynchronous job, including an empty commit with capacity to recover.
+        if self._reflow_persist_ratios[previews_stale] == "gap":
+            self._reflow_last_commit = (previews_stale, future, time.perf_counter() if future is None else None)
         self._reflow_window_first_task_at = None
         if self._reflow_fused_enabled:
             self._reflow_plan_fused_window()
@@ -2703,6 +2748,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._bucketwise_wait_inflight_updates()
         self.copy_grad_stream.synchronize()
         if self._single_grad_buffer:
+            self._reflow_mark_persist_demand()
             for group in {self.grad_position[param_id][0] for param_id in param_ids}:
                 self._wait_for_pending_state_updates(sub_group_id=group)
 
