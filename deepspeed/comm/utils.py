@@ -8,7 +8,7 @@ import inspect
 from deepspeed.utils import get_caller_func
 
 
-def get_local_rank_from_launcher():
+def get_local_rank_from_launcher(*, default=0):
 
     # DeepSpeed launcher will set it so get from there
     rank = os.environ.get('LOCAL_RANK')
@@ -16,9 +16,8 @@ def get_local_rank_from_launcher():
     if rank is None:
         rank = os.environ.get('OMPI_COMM_WORLD_LOCAL_RANK')
 
-    # Make it a single process job and set rank to 0
     if rank is None:
-        rank = 0
+        rank = default
 
     return int(rank)
 

@@ -17,6 +17,7 @@ import psutil
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
+from deepspeed.comm.utils import get_local_rank_from_launcher
 from deepspeed.runtime.utils import partition_uniform
 from deepspeed.utils import logger
 
@@ -51,9 +52,9 @@ def numa_cores_by_id():
 def gpu_input_count():
     """Number of local GPUs/processes the job was launched with (the 'GPU input'), matching the
     num_local_procs DeepSpeed uses for --bind_cores_to_rank core binding. The DeepSpeed launcher
-    exports it as LOCAL_SIZE; torchrun exports LOCAL_WORLD_SIZE; otherwise fall back to the world
-    size or the visible device count. This drives the per-rank core split."""
-    for var in ("LOCAL_SIZE", "LOCAL_WORLD_SIZE"):
+    exports it as LOCAL_SIZE; torchrun and Open MPI publish their own local sizes. Otherwise fall
+    back to the world size or the visible device count. This drives the per-rank core split."""
+    for var in ("LOCAL_SIZE", "LOCAL_WORLD_SIZE", "OMPI_COMM_WORLD_LOCAL_SIZE"):
         value = os.environ.get(var)
         if value is not None:
             try:
@@ -392,7 +393,7 @@ def plan_cpu_core_layout(main_thread_cores,
     total_visible = len(all_cores) if all_cores else (psutil.cpu_count() or 0)
     is_pinned = bool(affinity) and total_visible > 0 and len(affinity) < total_visible
 
-    local_rank = int(os.environ.get("LOCAL_RANK", -1))
+    local_rank = get_local_rank_from_launcher(default=-1)
     # The GPU input count (DeepSpeed num_local_procs) drives the per-rank core split, matching
     # the DeepSpeed --bind_cores_to_rank convention.
     local_world_size = gpu_input_count()

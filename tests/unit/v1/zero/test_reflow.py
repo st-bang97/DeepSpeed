@@ -131,13 +131,22 @@ def test_divide_host_cores_shares_the_host_node_by_node():
     assert sorted(cpu for share in thirds for cpu in share) == list(range(16))
 
 
-def test_plan_cpu_core_layout_divides_the_host_unless_bound_to_the_gpu_node(monkeypatch):
+@pytest.mark.parametrize("rank_env,size_env", [("LOCAL_RANK", "LOCAL_SIZE"),
+                                               ("OMPI_COMM_WORLD_LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_SIZE")])
+def test_plan_cpu_core_layout_divides_the_host_unless_bound_to_the_gpu_node(monkeypatch, rank_env, size_env):
     """Two GPUs on NUMA node 1 of a two-node host and unpinned ranks: by default the ranks share the whole host
     node by node; bound to the GPU node they share node 1 and leave node 0 idle."""
     nodes = {0: list(range(0, 4)) + list(range(8, 12)), 1: list(range(4, 8)) + list(range(12, 16))}
     monkeypatch.setattr(reflow_utils, "numa_cores_by_id", lambda: nodes)
-    monkeypatch.setattr(reflow_utils, "gpu_input_count", lambda: 2)
     monkeypatch.setattr(reflow_utils, "_isolate_rank_cpu_sets", lambda cores, *args: sorted(cores))
+    for variable in ("LOCAL_RANK", "LOCAL_SIZE", "LOCAL_WORLD_SIZE", "OMPI_COMM_WORLD_LOCAL_RANK",
+                     "OMPI_COMM_WORLD_LOCAL_SIZE"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(size_env, "2")
+    monkeypatch.setattr(
+        reflow_utils,
+        "resolve_gpu_numa_assignment", lambda local_rank, local_world_size: reflow_utils.GpuNumaAssignment(
+            1, local_world_size, local_rank, local_world_size, local_rank))
 
     class Unpinned:
 
@@ -149,10 +158,7 @@ def test_plan_cpu_core_layout_divides_the_host_unless_bound_to_the_gpu_node(monk
     def layouts(bind):
         plans = []
         for rank in range(2):
-            monkeypatch.setenv("LOCAL_RANK", str(rank))
-            monkeypatch.setattr(reflow_utils,
-                                "resolve_gpu_numa_assignment",
-                                lambda *_, rank=rank: reflow_utils.GpuNumaAssignment(1, 2, rank, 2, rank))
+            monkeypatch.setenv(rank_env, str(rank))
             _, rank_cores, groups, _, _ = reflow_utils.plan_cpu_core_layout(1, bind_to_gpu_numa_node=bind)
             plans.append((set(rank_cores), groups))
         return plans
@@ -432,11 +438,8 @@ needs_gpu_accelerator = pytest.mark.skipif(get_accelerator().device_name() == "c
 
 
 def skip_unless_reflow_builder(builder):
-    """The Reflow CPU optimizer extension of ``builder`` has to build here and needs AVX2 or AVX-512."""
     if not deepspeed.ops.__compatible_ops__.get(builder.NAME, False):
         pytest.skip(f"{builder.__name__} is not compatible on this system.")
-    if builder().simd_width() not in ("-D__AVX512__", "-D__AVX256__"):
-        pytest.skip("the Reflow CPU optimizer requires AVX2 or AVX-512")
 
 
 def skip_if_reflow_training_unsupported(optimizer_kind="adam"):
